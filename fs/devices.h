@@ -73,5 +73,11 @@
 #define DEV_URL_MINOR 4
 // /dev/mic
 #define DEV_MIC_MINOR 5
+// /dev/snd/controlC0
+#define DEV_SND_CONTROL_MINOR 6
+// /dev/snd/pcmC0D0p
+#define DEV_SND_PCM_PLAYBACK_MINOR 7
+// /dev/snd/pcmC0D0c
+#define DEV_SND_PCM_CAPTURE_MINOR 8
 
 #endif

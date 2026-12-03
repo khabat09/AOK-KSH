@@ -34,6 +34,7 @@
 #import "iOSFS.h"
 #import "SceneDelegate.h"
 #import "AudioDevice.h"
+#import "AudioALSA.h"
 #import "PasteboardDevice.h"
 #import "URLDevice.h"
 #import "LocationDevice.h"
@@ -76,11 +77,11 @@
 #import <os/lock.h>
 #include "platform/platform.h"
 
-// Visible in Console.app with subsystem app.ish.iSH-AOK, category suspend.
+// Visible in Console.app with subsystem app.ish.aok-ksh, category suspend.
 static os_log_t ISHSuspendLog(void) {
     static os_log_t log;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ log = os_log_create("app.ish.iSH-AOK", "suspend"); });
+    dispatch_once(&onceToken, ^{ log = os_log_create("app.ish.aok-ksh", "suspend"); });
     return log;
 }
 
@@ -2259,7 +2260,7 @@ static NSURL *AOKSharedFakefsDirectoryURL(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        queue = dispatch_queue_create("app.ish.iSH-AOK.Diagnostics", DISPATCH_QUEUE_SERIAL);
+        queue = dispatch_queue_create("app.ish.aok-ksh.Diagnostics", DISPATCH_QUEUE_SERIAL);
     });
     return queue;
 }
@@ -4456,7 +4457,49 @@ static TerminalViewController *CreateTerminalViewController(void) {
                                    @"path": @"/dev/mic"});
     }
     EnsureCharacterDevice("/dev/mic", S_IFCHR|0444, dev_make(DYN_DEV_MAJOR, DEV_MIC_MINOR));
-    
+
+    // /dev/snd: the ALSA surface. alsa-lib's `hw` PCM plugin opens a control
+    // node before it opens the PCM one, so all three are registered here.
+    // Playback and capture share the same AudioOutput/AudioCapture cores as
+    // /dev/dsp and /dev/mic.
+    err = dyn_dev_register((struct dev_ops *) &alsa_control_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_SND_CONTROL_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.snd_control.failed",
+                                 @"Boot failed while registering ALSA control device",
+                                 @"The filesystem was mounted, but AOK-iSH could not register /dev/snd/controlC0.",
+                                 @"Restart AOK-iSH. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/snd/controlC0"});
+    }
+    err = dyn_dev_register((struct dev_ops *) &alsa_pcm_playback_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_SND_PCM_PLAYBACK_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.snd_playback.failed",
+                                 @"Boot failed while registering ALSA playback device",
+                                 @"The filesystem was mounted, but AOK-iSH could not register /dev/snd/pcmC0D0p.",
+                                 @"Restart AOK-iSH. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/snd/pcmC0D0p"});
+    }
+    err = dyn_dev_register((struct dev_ops *) &alsa_pcm_capture_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_SND_PCM_CAPTURE_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.snd_capture.failed",
+                                 @"Boot failed while registering ALSA capture device",
+                                 @"The filesystem was mounted, but AOK-iSH could not register /dev/snd/pcmC0D0c.",
+                                 @"Restart AOK-iSH. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/snd/pcmC0D0c"});
+    }
+    EnsureDirectory("/dev/snd", 0755);
+    EnsureCharacterDevice("/dev/snd/controlC0", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_SND_CONTROL_MINOR));
+    EnsureCharacterDevice("/dev/snd/pcmC0D0p", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_SND_PCM_PLAYBACK_MINOR));
+    EnsureCharacterDevice("/dev/snd/pcmC0D0c", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_SND_PCM_CAPTURE_MINOR));
+
     // Emulate a RTC, read time only
     err = dyn_dev_register(&rtc_dev, DEV_CHAR, DEV_RTC_MAJOR, DEV_RTC_MINOR);
     if (err != 0) {
@@ -5198,7 +5241,7 @@ static TerminalViewController *CreateTerminalViewController(void) {
         return YES;
 
     if (self.localDnsServerQueue == nil)
-        self.localDnsServerQueue = dispatch_queue_create("app.ish.iSH-AOK.local-dns", DISPATCH_QUEUE_SERIAL);
+        self.localDnsServerQueue = dispatch_queue_create("app.ish.aok-ksh.local-dns", DISPATCH_QUEUE_SERIAL);
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0)
@@ -5272,7 +5315,7 @@ static TerminalViewController *CreateTerminalViewController(void) {
         if (self.pathMonitor == nil) {
             self.pathMonitor = nw_path_monitor_create();
             if (self.pathMonitorQueue == nil)
-                self.pathMonitorQueue = dispatch_queue_create("app.ish.iSH-AOK.dns-monitor", DISPATCH_QUEUE_SERIAL);
+                self.pathMonitorQueue = dispatch_queue_create("app.ish.aok-ksh.dns-monitor", DISPATCH_QUEUE_SERIAL);
             __weak typeof(self) weakSelf = self;
             nw_path_monitor_set_update_handler(self.pathMonitor, ^(nw_path_t path) {
                 __strong typeof(weakSelf) self = weakSelf;
