@@ -49,8 +49,31 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 # header includes <sys/mount.h>, which needs them. Eleven errors inside the
 # SDK's own headers, none of them in anyone's code.
 shim_include="-include $repo_root/kernel/native_libc.h -I$repo_root -D_DARWIN_C_SOURCE"
-CFLAGS="${CFLAGS:-} $shim_include"
-TARGET_CFLAGS="${TARGET_CFLAGS:-} $shim_include"
+
+# Xcode exports SDKROOT=iPhoneOS to this script, and cargo builds C for two
+# targets: the iOS target, and the HOST for build scripts and their
+# dependencies (helix-term's build script reaches helix-loader ->
+# tree-house -> tree-house-bindings, which is how this surfaced). SDKROOT
+# applies to both. On Apple Silicon the iPhoneOS SDK still carries an arm64
+# slice, so the host's arm64 build compiles and nobody notices; on an Intel
+# host the host target is x86_64, which the iPhoneOS SDK does not contain, and
+# every SDK header fails with "architecture not supported" / "unknown type
+# name '__uint64_t'". An editor-enabled app could not be built on an Intel Mac
+# at all.
+#
+# So do not inherit one sysroot: unset SDKROOT (below, before cargo) and name
+# each SDK where cc-rs looks for it. CFLAGS reaches a native/host build;
+# TARGET_CFLAGS reaches the cross build. xcrun rather than a guessed path, and
+# the same per-target split the partial link below already uses.
+case "$target" in
+    *-apple-ios-sim|*-apple-ios-macabi) target_sdk=iphonesimulator ;;
+    *-apple-ios)                        target_sdk=iphoneos ;;
+    *)                                  target_sdk=macosx ;;
+esac
+host_sdk_path=$(xcrun --sdk macosx --show-sdk-path)
+target_sdk_path=$(xcrun --sdk "$target_sdk" --show-sdk-path)
+CFLAGS="${CFLAGS:-} $shim_include -isysroot $host_sdk_path"
+TARGET_CFLAGS="${TARGET_CFLAGS:-} $shim_include -isysroot $target_sdk_path"
 export CFLAGS TARGET_CFLAGS
 
 # helix-term's build.rs clones every grammar in helix's languages.toml -- 301
@@ -73,6 +96,13 @@ export HELIX_DISABLE_AUTO_GRAMMAR_BUILD=1
 # CARGO_TARGET_DIR is left alone deliberately: cargo's own layout is what the
 # path above assumes, and overriding it in one place and not the other is how
 # this breaks silently.
+
+# SDKROOT is deliberately gone: each target's sysroot was named in CFLAGS /
+# TARGET_CFLAGS above. Leaving it set would make cc-rs hand the iPhoneOS SDK
+# to the host compile again. The partial link below names its SDK explicitly,
+# so it is unaffected.
+unset SDKROOT
+
 "$cargo" build $cargo_args
 
 # Found rather than named: a staticlib crate produces exactly one lib*.a at the
