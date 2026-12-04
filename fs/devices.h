@@ -79,5 +79,7 @@
 #define DEV_SND_PCM_PLAYBACK_MINOR 7
 // /dev/snd/pcmC0D0c
 #define DEV_SND_PCM_CAPTURE_MINOR 8
+// /dev/notification
+#define DEV_NOTIFICATION_MINOR 9
 
 #endif
