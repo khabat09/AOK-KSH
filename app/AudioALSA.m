@@ -230,95 +230,250 @@ static int alsa_interval_intersect(uint8_t *p, int param, uint32_t lo, uint32_t 
     return (flags & INT_EMPTY) ? _EINVAL : 0;
 }
 
-static bool alsa_iv_single(const uint8_t *p, int param) {
-    return !alsa_interval_empty(p, param) &&
-           alsa_interval_min(p, param) == alsa_interval_max(p, param);
+// A small interval, mirroring the kernel's snd_interval. The hw-rule set below
+// computes derived parameters (period/buffer sizes, their byte and time forms,
+// and the frame bits) with real interval arithmetic. Unlike the previous
+// "narrow to an exact single" version, a derived value that does not divide
+// evenly (e.g. period_size = period_time * rate / 1e6 with 125000 us at 44100
+// Hz = 5512.5 frames) stays an OPEN interval [5512, 5513) instead of being
+// forced to a single that contradicts its own derivation and empties the
+// dependent parameter. aplay's set_period_time_near()/set_buffer_time_near()
+// rely on that: they set a period time that is not an exact frame multiple and
+// expect the reverse derivation to keep it open, not fail with EINVAL.
+typedef struct {
+    uint32_t min, max;
+    bool openmin, openmax, integer, empty;
+} alsa_iv_t;
+
+static alsa_iv_t alsa_iv_read(const uint8_t *p, int param) {
+    alsa_iv_t v;
+    uint32_t f = alsa_interval_flags(p, param);
+    v.min = alsa_interval_min(p, param);
+    v.max = alsa_interval_max(p, param);
+    v.openmin = (f & INT_OPENMIN) != 0;
+    v.openmax = (f & INT_OPENMAX) != 0;
+    v.integer = (f & INT_INTEGER) != 0;
+    v.empty = (f & INT_EMPTY) != 0 || v.min > v.max;
+    return v;
 }
 
-// Narrow PARAM to [lo, hi] when it is still a range. A parameter the caller
-// fixed is left alone: a derived value must never turn an explicit choice
-// into an empty set, and HW_PARAMS rejects a genuinely inconsistent
-// combination anyway.
-static bool alsa_iv_narrow(uint8_t *p, int param, uint32_t lo, uint32_t hi,
-                           uint32_t *cmask) {
-    if (alsa_interval_empty(p, param) || alsa_iv_single(p, param))
-        return false;
-    uint32_t min = alsa_interval_min(p, param);
-    uint32_t max = alsa_interval_max(p, param);
-    uint32_t newMin = min < lo ? lo : min;
-    uint32_t newMax = max > hi ? hi : max;
-    if (newMin > newMax)
-        return false; // no overlap; leave the caller's interval as it was
-    if (newMin == min && newMax == max)
-        return false;
-    alsa_wr32(alsa_hw_interval(p, param), 0, newMin);
-    alsa_wr32(alsa_hw_interval(p, param), 4, newMax);
-    *cmask |= 1u << param;
-    return true;
+static void alsa_iv_write(uint8_t *p, int param, alsa_iv_t v) {
+    uint32_t f = 0;
+    if (v.openmin) f |= INT_OPENMIN;
+    if (v.openmax) f |= INT_OPENMAX;
+    if (v.integer) f |= INT_INTEGER;
+    if (v.empty || v.min > v.max) f |= INT_EMPTY;
+    alsa_wr32(alsa_hw_interval(p, param), 0, v.min);
+    alsa_wr32(alsa_hw_interval(p, param), 4, v.max);
+    alsa_wr32(alsa_hw_interval(p, param), 8, f);
 }
 
-// The subset of the kernel's hw-rule set that ties frame/period/buffer sizes
-// and their byte and time forms together. A rule fires only when all of its
-// inputs are fixed, which is enough for the real callers: aplay and
-// speaker-test fix rate, channels, buffer time and period time before asking
-// for a configuration, and the plug plugin derives the slave's sizes before
-// it calls HW_PARAMS.
-static void alsa_derive(uint8_t *p, uint32_t *cmask) {
-    for (int pass = 0; pass < 8; pass++) {
-        bool c = false;
-        uint32_t sb = alsa_iv_single(p, P_SAMPLE_BITS) ? alsa_interval_min(p, P_SAMPLE_BITS) : 0;
-        uint32_t ch = alsa_iv_single(p, P_CHANNELS) ? alsa_interval_min(p, P_CHANNELS) : 0;
-        uint32_t fb = alsa_iv_single(p, P_FRAME_BITS) ? alsa_interval_min(p, P_FRAME_BITS) : 0;
-        uint32_t rate = alsa_iv_single(p, P_RATE) ? alsa_interval_min(p, P_RATE) : 0;
-        uint32_t ps = alsa_iv_single(p, P_PERIOD_SIZE) ? alsa_interval_min(p, P_PERIOD_SIZE) : 0;
-        uint32_t periods = alsa_iv_single(p, P_PERIODS) ? alsa_interval_min(p, P_PERIODS) : 0;
-        uint32_t bs = alsa_iv_single(p, P_BUFFER_SIZE) ? alsa_interval_min(p, P_BUFFER_SIZE) : 0;
-        uint32_t ptime = alsa_iv_single(p, P_PERIOD_TIME) ? alsa_interval_min(p, P_PERIOD_TIME) : 0;
-        uint32_t btime = alsa_iv_single(p, P_BUFFER_TIME) ? alsa_interval_min(p, P_BUFFER_TIME) : 0;
+static bool alsa_iv_empty(const alsa_iv_t *v) { return v->empty || v->min > v->max; }
 
-        if (sb && ch)
-            c |= alsa_iv_narrow(p, P_FRAME_BITS, sb * ch, sb * ch, cmask);
-        if (sb && fb)
-            c |= alsa_iv_narrow(p, P_CHANNELS, fb / sb, (fb + sb - 1) / sb, cmask);
-        if (fb && ps)
-            c |= alsa_iv_narrow(p, P_PERIOD_BYTES, ps * fb / 8, ps * fb / 8, cmask);
-        if (fb && bs)
-            c |= alsa_iv_narrow(p, P_BUFFER_BYTES, bs * fb / 8, bs * fb / 8, cmask);
-        if (fb && alsa_iv_single(p, P_PERIOD_BYTES)) {
-            uint32_t v = alsa_interval_min(p, P_PERIOD_BYTES) * 8 / fb;
-            c |= alsa_iv_narrow(p, P_PERIOD_SIZE, v, v, cmask);
-        }
-        if (fb && alsa_iv_single(p, P_BUFFER_BYTES)) {
-            uint32_t v = alsa_interval_min(p, P_BUFFER_BYTES) * 8 / fb;
-            c |= alsa_iv_narrow(p, P_BUFFER_SIZE, v, v, cmask);
-        }
-        if (ps && periods) {
-            uint32_t v = ps * periods;
-            c |= alsa_iv_narrow(p, P_BUFFER_SIZE, v, v, cmask);
-        }
-        if (bs && ps)
-            c |= alsa_iv_narrow(p, P_PERIODS, bs / ps, (bs + ps - 1) / ps, cmask);
-        if (bs && periods)
-            c |= alsa_iv_narrow(p, P_PERIOD_SIZE, bs / periods, (bs + periods - 1) / periods, cmask);
-        if (rate && ps) {
-            uint32_t v = (uint32_t) ((uint64_t) ps * 1000000 / rate);
-            c |= alsa_iv_narrow(p, P_PERIOD_TIME, v, v, cmask);
-        }
-        if (rate && bs) {
-            uint32_t v = (uint32_t) ((uint64_t) bs * 1000000 / rate);
-            c |= alsa_iv_narrow(p, P_BUFFER_TIME, v, v, cmask);
-        }
-        if (rate && btime) {
-            uint32_t v = (uint32_t) ((uint64_t) btime * rate / 1000000);
-            c |= alsa_iv_narrow(p, P_BUFFER_SIZE, v, v, cmask);
-        }
-        if (rate && ptime) {
-            uint32_t v = (uint32_t) ((uint64_t) ptime * rate / 1000000);
-            c |= alsa_iv_narrow(p, P_PERIOD_SIZE, v, v, cmask);
-        }
-        if (!c)
-            break;
+// snd_interval_refine: intersect dst with v, honoring open bounds. Returns < 0
+// on empty, 0 if unchanged, 1 if changed. An integer interval closes open
+// bounds (min++/max--) the way the kernel does.
+static int alsa_iv_refine(alsa_iv_t *i, const alsa_iv_t *v) {
+    int changed = 0;
+    if (alsa_iv_empty(i))
+        return _EINVAL;
+    if (i->min < v->min) {
+        i->min = v->min; i->openmin = v->openmin; changed = 1;
+    } else if (i->min == v->min && !i->openmin && v->openmin) {
+        i->openmin = 1; changed = 1;
     }
+    if (i->max > v->max) {
+        i->max = v->max; i->openmax = v->openmax; changed = 1;
+    } else if (i->max == v->max && !i->openmax && v->openmax) {
+        i->openmax = 1; changed = 1;
+    }
+    if (!i->integer && v->integer) {
+        i->integer = 1; changed = 1;
+    }
+    if (i->integer) {
+        if (i->openmin) { i->min++; i->openmin = 0; }
+        if (i->openmax) { i->max--; i->openmax = 0; }
+    } else if (!i->openmin && !i->openmax && i->min == i->max) {
+        i->integer = 1;
+    }
+    if (alsa_iv_empty(i)) {
+        i->empty = 1;
+        return _EINVAL;
+    }
+    return changed;
+}
+
+static uint32_t alsa_iv_div32(uint32_t a, uint32_t b, uint32_t *r) {
+    if (b == 0) { *r = 0; return UINT32_MAX; }
+    *r = a % b;
+    return a / b;
+}
+
+static uint32_t alsa_iv_muldiv32(uint32_t a, uint32_t b, uint32_t c, uint32_t *r) {
+    uint64_t n = (uint64_t) a * b;
+    if (c == 0) { *r = 0; return UINT32_MAX; }
+    *r = (uint32_t) (n % c);
+    n /= c;
+    if (n >= UINT32_MAX) { *r = 0; return UINT32_MAX; }
+    return (uint32_t) n;
+}
+
+// snd_interval a * b (capped at UINT32_MAX)
+static alsa_iv_t alsa_iv_mul(const alsa_iv_t *a, const alsa_iv_t *b) {
+    alsa_iv_t c;
+    c.empty = 0;
+    c.min = (uint64_t) a->min * b->min > UINT32_MAX ? UINT32_MAX : a->min * b->min;
+    c.openmin = a->openmin || b->openmin;
+    c.max = (uint64_t) a->max * b->max > UINT32_MAX ? UINT32_MAX : a->max * b->max;
+    c.openmax = a->openmax || b->openmax;
+    c.integer = a->integer && b->integer;
+    if (alsa_iv_empty(&c)) c.empty = 1;
+    return c;
+}
+
+// snd_interval a / b (rounds, produces open bounds on remainder)
+static alsa_iv_t alsa_iv_div(const alsa_iv_t *a, const alsa_iv_t *b) {
+    alsa_iv_t c;
+    uint32_t r;
+    c.empty = 0;
+    c.min = alsa_iv_div32(a->min, b->max, &r);
+    c.openmin = (r != 0) || a->openmin || b->openmax;
+    if (b->min > 0) {
+        c.max = alsa_iv_div32(a->max, b->min, &r);
+        if (r) {
+            c.max++; c.openmax = 1;
+        } else {
+            c.openmax = a->openmax || b->openmin;
+        }
+    } else {
+        c.max = UINT32_MAX; c.openmax = 0;
+    }
+    c.integer = 0;
+    if (alsa_iv_empty(&c)) c.empty = 1;
+    return c;
+}
+
+// snd_interval a * b / k (rounds up on remainder)
+static alsa_iv_t alsa_iv_muldivk(const alsa_iv_t *a, const alsa_iv_t *b, uint32_t k) {
+    alsa_iv_t c;
+    uint32_t r;
+    c.empty = 0;
+    c.min = alsa_iv_muldiv32(a->min, b->min, k, &r);
+    c.openmin = (r != 0) || a->openmin || b->openmin;
+    c.max = alsa_iv_muldiv32(a->max, b->max, k, &r);
+    if (r) {
+        c.max++; c.openmax = 1;
+    } else {
+        c.openmax = a->openmax || b->openmax;
+    }
+    c.integer = 0;
+    if (alsa_iv_empty(&c)) c.empty = 1;
+    return c;
+}
+
+// snd_interval a * k / b (rounds up on remainder)
+static alsa_iv_t alsa_iv_mulkdiv(const alsa_iv_t *a, uint32_t k, const alsa_iv_t *b) {
+    alsa_iv_t c;
+    uint32_t r;
+    c.empty = 0;
+    c.min = alsa_iv_muldiv32(a->min, k, b->max, &r);
+    c.openmin = (r != 0) || a->openmin || b->openmax;
+    if (b->min > 0) {
+        c.max = alsa_iv_muldiv32(a->max, k, b->min, &r);
+        if (r) {
+            c.max++; c.openmax = 1;
+        } else {
+            c.openmax = a->openmax || b->openmin;
+        }
+    } else {
+        c.max = UINT32_MAX; c.openmax = 0;
+    }
+    c.integer = 0;
+    if (alsa_iv_empty(&c)) c.empty = 1;
+    return c;
+}
+
+// Run one kernel hw-rule: var = f(dep0, dep1). Refine var with the computed
+// interval; return changed (1) if var moved. k/kind encode the function.
+typedef struct { int var, d0, d1; uint32_t k; int kind; } alsa_rule_t;
+enum { ALSA_RULE_MUL = 0, ALSA_RULE_DIV = 1, ALSA_RULE_MULDIVK = 2, ALSA_RULE_MULKDIV = 3 };
+
+static int alsa_run_rule(uint8_t *p, int param, alsa_rule_t r, uint32_t *cmask) {
+    alsa_iv_t a = alsa_iv_read(p, r.d0);
+    alsa_iv_t b = alsa_iv_read(p, r.d1);
+    alsa_iv_t c;
+    if (alsa_iv_empty(&a) || alsa_iv_empty(&b))
+        return 0;
+    switch (r.kind) {
+        case ALSA_RULE_MUL: c = alsa_iv_mul(&a, &b); break;
+        case ALSA_RULE_DIV: c = alsa_iv_div(&a, &b); break;
+        case ALSA_RULE_MULDIVK: c = alsa_iv_muldivk(&a, &b, r.k); break;
+        default: c = alsa_iv_mulkdiv(&a, r.k, &b); break;
+    }
+    alsa_iv_t cur = alsa_iv_read(p, param);
+    int ch = alsa_iv_refine(&cur, &c);
+    if (ch < 0)
+        return ch;
+    if (ch > 0) {
+        alsa_iv_write(p, param, cur);
+        *cmask |= 1u << param;
+    }
+    return ch;
+}
+
+// The kernel's hw-rule set (refine_rules[] in alsa-lib pcm_params.c), applied
+// to a fixpoint. A rule fires whenever a dependency changed, not only when it
+// is a single value; the interval arithmetic keeps derived parameters open
+// when the exact target is not representable, so a fixed period time like
+// 125000 us at 44100 Hz does not empty period_size.
+static void alsa_derive(uint8_t *p, uint32_t *cmask) {
+    static const alsa_rule_t rules[] = {
+        { P_SAMPLE_BITS, P_FRAME_BITS, P_CHANNELS, 0, ALSA_RULE_DIV },
+        { P_FRAME_BITS, P_SAMPLE_BITS, P_CHANNELS, 0, ALSA_RULE_MUL },
+        { P_FRAME_BITS, P_PERIOD_BYTES, P_PERIOD_SIZE, 8, ALSA_RULE_MULKDIV },
+        { P_FRAME_BITS, P_BUFFER_BYTES, P_BUFFER_SIZE, 8, ALSA_RULE_MULKDIV },
+        { P_CHANNELS, P_FRAME_BITS, P_SAMPLE_BITS, 0, ALSA_RULE_DIV },
+        { P_RATE, P_PERIOD_SIZE, P_PERIOD_TIME, 1000000, ALSA_RULE_MULKDIV },
+        { P_RATE, P_BUFFER_SIZE, P_BUFFER_TIME, 1000000, ALSA_RULE_MULKDIV },
+        { P_PERIODS, P_BUFFER_SIZE, P_PERIOD_SIZE, 0, ALSA_RULE_DIV },
+        { P_PERIOD_SIZE, P_BUFFER_SIZE, P_PERIODS, 0, ALSA_RULE_DIV },
+        { P_PERIOD_SIZE, P_PERIOD_BYTES, P_FRAME_BITS, 8, ALSA_RULE_MULKDIV },
+        { P_PERIOD_SIZE, P_PERIOD_TIME, P_RATE, 1000000, ALSA_RULE_MULDIVK },
+        { P_BUFFER_SIZE, P_PERIOD_SIZE, P_PERIODS, 0, ALSA_RULE_MUL },
+        { P_BUFFER_SIZE, P_BUFFER_BYTES, P_FRAME_BITS, 8, ALSA_RULE_MULKDIV },
+        { P_BUFFER_SIZE, P_BUFFER_TIME, P_RATE, 1000000, ALSA_RULE_MULDIVK },
+        { P_PERIOD_BYTES, P_PERIOD_SIZE, P_FRAME_BITS, 8, ALSA_RULE_MULDIVK },
+        { P_BUFFER_BYTES, P_BUFFER_SIZE, P_FRAME_BITS, 8, ALSA_RULE_MULDIVK },
+        { P_PERIOD_TIME, P_PERIOD_SIZE, P_RATE, 1000000, ALSA_RULE_MULKDIV },
+        { P_BUFFER_TIME, P_BUFFER_SIZE, P_RATE, 1000000, ALSA_RULE_MULKDIV },
+    };
+    enum { NRULES = (int) (sizeof(rules) / sizeof(rules[0])) };
+
+    // vstamp[k] and rstamp[r] mirror snd_pcm_hw_refine_soft's dirty tracking.
+    uint32_t vstamp[P_TICK_TIME + 1], rstamp[NRULES];
+    unsigned stamp = 2;
+    uint32_t rmask = alsa_rd32(p, HW_RMASK);
+    for (int k = 0; k < NRULES; k++) rstamp[k] = 0;
+    for (int k = P_SAMPLE_BITS; k <= P_TICK_TIME; k++) vstamp[k] = (rmask & (1u << k)) ? 1 : 0;
+
+    bool again;
+    do {
+        again = false;
+        for (int k = 0; k < NRULES; k++) {
+            const alsa_rule_t *r = &rules[k];
+            if (vstamp[r->d0] <= rstamp[k] && vstamp[r->d1] <= rstamp[k])
+                continue;
+            int changed = alsa_run_rule(p, r->var, *r, cmask);
+            rstamp[k] = stamp;
+            if (changed > 0) {
+                vstamp[r->var] = stamp;
+                again = true;
+            } else if (changed < 0) {
+                return; // empty: leave it; HW_PARAMS will reject with EINVAL
+            }
+            stamp++;
+        }
+    } while (again);
 }
 
 static void alsa_put_string(uint8_t *p, size_t off, size_t cap, const char *s) {
