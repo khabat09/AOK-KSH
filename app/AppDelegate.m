@@ -37,6 +37,7 @@
 #import "AudioALSA.h"
 #import "PasteboardDevice.h"
 #import "URLDevice.h"
+#import "NotificationDevice.h"
 #import "LocationDevice.h"
 #import "MicDevice.h"
 #import "AudioPlayerEngine.h"
@@ -4410,6 +4411,26 @@ static TerminalViewController *CreateTerminalViewController(void) {
     }
     EnsureCharacterDevice("/dev/url", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_URL_MINOR));
 
+    // /dev/notification: write a JSON object, iOS posts a local notification.
+    // Registered like /dev/url rather than exposed as a command, so it composes
+    // with redirection and needs no binary in the guest filesystem.
+    //
+    // Plain literals, like the other device registrations whose failure no user
+    // should ever see: a new NSLocalizedString key needs nine translations or
+    // tools/check-string-catalogue.py, which gates a release tag, fails.
+    err = dyn_dev_register(&notification_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_NOTIFICATION_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.notification.failed",
+                                 @"Boot failed while registering notification device",
+                                 @"The filesystem was mounted, but AOK-Workstation could not register /dev/notification.",
+                                 @"Restart AOK-Workstation. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/notification"});
+    }
+    EnsureCharacterDevice("/dev/notification", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_NOTIFICATION_MINOR));
+
     err = dyn_dev_register((struct dev_ops *) &audio_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_DSP_MINOR);
     if (err != 0) {
         return RecordBootFailure(err,
@@ -5707,6 +5728,10 @@ static UINavigationController *CreateAboutNavigationController(BOOL recoveryMode
     [ISHDiagnosticsStore recordBreadcrumb:@"application.didFinishLaunching"
                                   details:launchOptions.count != 0 ? @{@"launchOptions": launchOptions.description} : nil];
     ISHInstallHomeScreenQuickActions();
+    // Install the UNUserNotificationCenter delegate up front so a /dev/notification
+    // write always shows while the app is on screen. This only registers a delegate;
+    // it never prompts -- authorization is still requested lazily on first write.
+    notification_install_delegate();
     // Re-donate the App Shortcuts phrases (app/ISHAppShortcuts.swift). Looked
     // up at runtime rather than through the generated Swift header: that
     // header belongs to the app target, and this file compiles earlier, in

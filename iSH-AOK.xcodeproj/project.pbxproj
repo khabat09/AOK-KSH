@@ -157,6 +157,7 @@
 		9E0E330D31CAA2DC36F0F208 /* FoundationModels.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1C46BFA5283C8409E80F5EC /* FoundationModels.framework */; settings = {ATTRIBUTES = (Weak, ); }; };
 		A143B4E425BDFAE03A1725CD /* AOKFoundationModelsBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F681FC66C14DDED4FBD7BD6 /* AOKFoundationModelsBridge.swift */; };
 		AA01URLDEV0000000000BB01 /* URLDevice.m in Sources */ = {isa = PBXBuildFile; fileRef = AA02URLDEV0000000000BB02 /* URLDevice.m */; };
+		AA01NOTIF0000000000BB01 /* NotificationDevice.m in Sources */ = {isa = PBXBuildFile; fileRef = AA02NOTIF0000000000BB02 /* NotificationDevice.m */; };
 		AC2AD539A8142C5355A695A5 /* WorkspaceFileManager.m in Sources */ = {isa = PBXBuildFile; fileRef = 8DA9B7B2A14CC33EF9CF003E /* WorkspaceFileManager.m */; };
 		AC2AD539A8142C5355A695B7 /* ShellFileBrowser.m in Sources */ = {isa = PBXBuildFile; fileRef = 8DA9B7B2A14CC33EF9CF00B7 /* ShellFileBrowser.m */; };
 		AC2AD539A8142C5355A695C1 /* Snippets.m in Sources */ = {isa = PBXBuildFile; fileRef = 8DA9B7B2A14CC33EF9CF00C1 /* Snippets.m */; };
@@ -674,6 +675,8 @@
 		A6CA9F3287E76895B984C378 /* DisplayRFBClient.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = DisplayRFBClient.h; sourceTree = "<group>"; };
 		AA02URLDEV0000000000BB02 /* URLDevice.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = URLDevice.m; sourceTree = "<group>"; };
 		AA03URLDEV0000000000BB03 /* URLDevice.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = URLDevice.h; sourceTree = "<group>"; };
+		AA02NOTIF0000000000BB02 /* NotificationDevice.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = NotificationDevice.m; sourceTree = "<group>"; };
+		AA03NOTIF0000000000BB03 /* NotificationDevice.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = NotificationDevice.h; sourceTree = "<group>"; };
 		B023928FD74F4E108378A110 /* AudioPlayerEngine.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = AudioPlayerEngine.h; sourceTree = "<group>"; };
 		B943617711E6F6314E471864 /* manifest.json */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.json; path = manifest.json; sourceTree = "<group>"; };
 		BB0B848E2586A4CF00208600 /* XcodeDefault.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = XcodeDefault.xcconfig; sourceTree = "<group>"; };
@@ -1095,6 +1098,8 @@
 				650B337322EA235C00B4C03E /* PasteboardDevice.m */,
 				AA02URLDEV0000000000BB02 /* URLDevice.m */,
 				AA03URLDEV0000000000BB03 /* URLDevice.h */,
+				AA02NOTIF0000000000BB02 /* NotificationDevice.m */,
+				AA03NOTIF0000000000BB03 /* NotificationDevice.h */,
 				BB235535235D489400139E00 /* LocationDevice.h */,
 				BB235533235D488400139E00 /* LocationDevice.m */,
 				408A263B23644102008A4E81 /* iOSFS.h */,
@@ -2298,6 +2303,7 @@
 				BB28C7BA268975AA00BDC834 /* iOSFS.m in Sources */,
 				BB28C7BC268975B000BDC834 /* PasteboardDevice.m in Sources */,
 				AA01URLDEV0000000000BB01 /* URLDevice.m in Sources */,
+				AA01NOTIF0000000000BB01 /* NotificationDevice.m in Sources */,
 				5DABED382B41E2150078F3FB /* hostinfo.m in Sources */,
 				F8AF2E023A182D2DF0E331A0 /* DisplayRFBShaders.metal in Sources */,
 			);

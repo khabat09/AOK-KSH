@@ -214,6 +214,7 @@ const struct dev_node_spec dev_dynamic_nodes[] = {
     // construction (no ->write, so a write is EBADF), and 0444 is what /dev
     // publishes for a capture node whose only operation is read.
     {"mic",       0444, DYN_DEV_MAJOR, DEV_MIC_MINOR},
+    {"notification", 0666, DYN_DEV_MAJOR, DEV_NOTIFICATION_MINOR},
 };
 const size_t dev_dynamic_nodes_count = sizeof(dev_dynamic_nodes)/sizeof(dev_dynamic_nodes[0]);
 
