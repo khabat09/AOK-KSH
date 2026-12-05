@@ -218,4 +218,5 @@ browser is exactly who it was written for. Start at
 | [proc-ish.md](proc-ish.md) | `/proc/ish` — the build, the settings, the JIT switches, the app's own memory, and the guest-side preference surface |
 | [guest-cpus.md](guest-cpus.md) | what each guest CPU reports to software — x86's AVX and AVX-512, arm64's MOPS, riscv64's RVA23 and vector unit |
 | [fuse.md](fuse.md) | the FUSE implementation, `/dev/fuse`, and what it supports |
+| [audio.md](audio.md) | sound in the guest: `/dev/dsp` playback, `/dev/mic` capture, and ALSA `/dev/snd` (`aplay`/`arecord`) |
 | [riscv64-vendor-extensions.md](riscv64-vendor-extensions.md) | how non-standard riscv64 vendor extensions are handled |

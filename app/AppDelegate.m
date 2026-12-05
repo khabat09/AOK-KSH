@@ -34,9 +34,11 @@
 #import "iOSFS.h"
 #import "SceneDelegate.h"
 #import "AudioDevice.h"
+#import "AudioALSA.h"
 #import "PasteboardDevice.h"
 #import "URLDevice.h"
 #import "LocationDevice.h"
+#import "MicDevice.h"
 #import "AudioPlayerEngine.h"
 #import "SwapFilePicker.h"
 #import "NSObject+SaneKVO.h"
@@ -4420,7 +4422,71 @@ static TerminalViewController *CreateTerminalViewController(void) {
                                    @"path": @"/dev/dsp"});
     }
     EnsureCharacterDevice("/dev/dsp", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_DSP_MINOR));
-    
+
+    // /dev/mic: raw capture. Read-only, and the node says so (0444).
+    //
+    // The title and reason are plain literals, unlike every device above: a new
+    // NSLocalizedString key has to arrive with nine translations in
+    // app/Localizable.xcstrings or tools/check-string-catalogue.py -- which
+    // gates a release tag -- fails, and this alert only appears if registering
+    // the device fails outright (a double registration), which no user should
+    // ever see. Localising it properly means adding the three keys and their
+    // translations in app/Localizable.xcstrings, then wrapping these strings.
+    err = dyn_dev_register((struct dev_ops *) &mic_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_MIC_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.mic.failed",
+                                 @"Boot failed while registering microphone device",
+                                 @"The filesystem was mounted, but AOK-Workstation could not register /dev/mic.",
+                                 @"Restart AOK-Workstation. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/mic"});
+    }
+    EnsureCharacterDevice("/dev/mic", S_IFCHR|0444, dev_make(DYN_DEV_MAJOR, DEV_MIC_MINOR));
+
+    // /dev/snd: the ALSA surface. alsa-lib's `hw` PCM plugin opens a control
+    // node before it opens the PCM one, so all three are registered here.
+    // Playback and capture share the same AudioOutput/AudioCapture cores as
+    // /dev/dsp and /dev/mic.
+    err = dyn_dev_register((struct dev_ops *) &alsa_control_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_SND_CONTROL_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.snd_control.failed",
+                                 @"Boot failed while registering ALSA control device",
+                                 @"The filesystem was mounted, but AOK-Workstation could not register /dev/snd/controlC0.",
+                                 @"Restart AOK-Workstation. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/snd/controlC0"});
+    }
+    err = dyn_dev_register((struct dev_ops *) &alsa_pcm_playback_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_SND_PCM_PLAYBACK_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.snd_playback.failed",
+                                 @"Boot failed while registering ALSA playback device",
+                                 @"The filesystem was mounted, but AOK-Workstation could not register /dev/snd/pcmC0D0p.",
+                                 @"Restart AOK-Workstation. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/snd/pcmC0D0p"});
+    }
+    err = dyn_dev_register((struct dev_ops *) &alsa_pcm_capture_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_SND_PCM_CAPTURE_MINOR);
+    if (err != 0) {
+        return RecordBootFailure(err,
+                                 @"boot.device.snd_capture.failed",
+                                 @"Boot failed while registering ALSA capture device",
+                                 @"The filesystem was mounted, but AOK-Workstation could not register /dev/snd/pcmC0D0c.",
+                                 @"Restart AOK-Workstation. If this repeats, open Diagnostics from recovery mode.",
+                                 @{@"root": bootRoot,
+                                   @"guestABI": guestABI ?: @"",
+                                   @"path": @"/dev/snd/pcmC0D0c"});
+    }
+    EnsureDirectory("/dev/snd", 0755);
+    EnsureCharacterDevice("/dev/snd/controlC0", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_SND_CONTROL_MINOR));
+    EnsureCharacterDevice("/dev/snd/pcmC0D0p", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_SND_PCM_PLAYBACK_MINOR));
+    EnsureCharacterDevice("/dev/snd/pcmC0D0c", S_IFCHR|0666, dev_make(DYN_DEV_MAJOR, DEV_SND_PCM_CAPTURE_MINOR));
+
     // Emulate a RTC, read time only
     err = dyn_dev_register(&rtc_dev, DEV_CHAR, DEV_RTC_MAJOR, DEV_RTC_MINOR);
     if (err != 0) {

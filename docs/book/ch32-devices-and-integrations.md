@@ -57,6 +57,18 @@ That is the second time in this book that `/AOK/persist` is chosen for its
 reasoning for the LLM chat log. When the app itself is a consumer of a file, the
 fakefs translation is a cost with no benefit.
 
+Three guest-facing devices share those two cores. `/dev/dsp` is OSS playback
+(S16LE, 8-48 kHz, one or two channels, `SNDCTL_DSP_*`, and a RIFF/WAVE header on
+a written buffer is recognised). `/dev/mic` is raw 48 kHz mono S16LE capture,
+read-only and shared by every opener. `/dev/snd` is a small ALSA surface —
+`controlC0`, `pcmC0D0p` and `pcmC0D0c` — implementing the ioctl subset alsa-lib's
+`hw` plugin issues, so `aplay`, `arecord`, `speaker-test`, paplay, games and
+browsers that speak ALSA work unchanged through the `default` (`plug` → `hw`)
+device. It advertises only interleaved S16LE at 8-48 kHz and one or two
+channels, and deliberately does not offer `mmap`: the status and control pages
+are served through `SNDRV_PCM_IOCTL_SYNC_PTR`, which alsa-lib falls back to when
+`mmap` fails.
+
 ## 32.3 Shortcuts, and four traps
 
 Apple Shortcuts is the phone's own automation system, and the integration makes

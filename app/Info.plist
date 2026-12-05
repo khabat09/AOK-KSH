@@ -141,6 +141,8 @@
 	<string>Programs running in AOK-Workstation will be allowed to track your location in the background.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Programs running in AOK-Workstation will be allowed to see your location.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Programs running in AOK-Workstation can record audio from the microphone when you read /dev/mic.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>AOK-Workstation deletes a video from your library only when you choose Delete Original in the Media Converter.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
