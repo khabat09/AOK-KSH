@@ -23,6 +23,11 @@
 // an Apple Silicon host already emits these aliases; that is why CI never saw
 // this and an Intel host could not build the app. struct stat is the 64-bit
 // structure on both, which is exactly what these aliases mean.
+//
+// Apple only: glibc (the Linux CI and CLI build) has stat64/fstat64/lstat64
+// and struct stat64 of its own. Aliasing them there rewrites glibc's
+// "struct stat64" into a second "struct stat", which is a redefinition.
+#ifdef __APPLE__
 #ifndef stat64
 #define stat64 stat
 #endif
@@ -31,4 +36,5 @@
 #endif
 #ifndef lstat64
 #define lstat64 lstat
+#endif
 #endif
