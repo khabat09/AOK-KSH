@@ -40,6 +40,20 @@ status, host information via `/proc/ish/host_info` — and they share the honest
 limitation: these exist only in the app, because "the command-line build has no
 iOS to ask".
 
+The newest member is `/dev/notification`, write-only like `/dev/url`: a single
+JSON object posts an iOS local notification through `UNUserNotificationCenter`.
+
+```sh
+echo '{"title":"Build finished","body":"make exited 0"}' > /dev/notification
+```
+
+Permission is requested lazily, on the first write that would post, never at
+launch. The optional `sound`, `delay`, `id` and `present` fields, the 5-second
+write timeout and the `EINVAL`/`EPERM`/`ETIMEDOUT` contract are documented in
+`opt/AOK/docs/notification.md`. The foreground delegate that makes a
+notification visible while the app is on screen is why a command that finishes
+while the terminal is frontmost is not silently swallowed.
+
 ## 32.2 Audio
 
 Audio is the exception that proves the rule, because it needs more than a byte
