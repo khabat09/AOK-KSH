@@ -1,0 +1,1447 @@
+//
+//  CameraDevice.m
+//  AOK-Workstation
+//
+//  /dev/video0 and /dev/video1: a V4L2 capture node backed by the iOS camera.
+//
+//  The guest speaks V4L2 (videodev2.h); the phone speaks AVCaptureSession, in
+//  CameraCapture. This file is the translation: the capture ioctls, the buffer
+//  queue, the mmap of those buffers, and read() as an MJPEG stream. Nothing
+//  above the ioctl layer knows the camera is not a Linux device; nothing below
+//  it knows what a V4L2 buffer is.
+//
+//  Every guest ABI this tree has is little-endian (ppc64 here is ppc64le), so
+//  V4L2's native-endian structs are copied by offset; only the i386 and 64-bit
+//  sizes differ, and video_buffer_guest_size says which is which.
+//
+//  Buffers are host temp files (the trick tmpfs and virtgpu use): mmap maps
+//  the same page cache the frame writes go into, so MAP_SHARED works and no
+//  copy is needed between the host and the guest's view of a buffer.
+//
+
+#import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
+#import <UIKit/UIKit.h>   // NSValue's CGSizeValue
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "CameraDevice.h"
+#include "CameraCapture.h"
+#include "emu/memory.h"
+#include "fs/dev.h"
+#include "fs/devices.h"
+#include "fs/fd.h"
+#include "fs/poll.h"
+#include "fs/real.h"
+#include "kernel/abi.h"
+#include "kernel/calls.h"
+#include "kernel/errno.h"
+#include "kernel/task.h"
+#include "util/sync.h"
+
+// ---- the V4L2 uAPI (linux/videodev2.h) --------------------------------------
+//
+// Numbers, not headers: the host has no videodev2.h (and on a Mac, no Linux
+// headers at all), and what matters here is the ioctl number's NR field and
+// the field offsets inside each struct.
+
+#define V4L2_CAP_VIDEO_CAPTURE 0x00000001u
+#define V4L2_CAP_READWRITE 0x01000000u
+#define V4L2_CAP_STREAMING 0x04000000u
+#define V4L2_CAP_DEVICE_CAPS 0x80000000u
+#define V4L2_CAP_TIMEPERFRAME 0x00001000u
+
+#define V4L2_BUF_TYPE_VIDEO_CAPTURE 1u
+#define V4L2_MEMORY_MMAP 1u
+#define V4L2_MEMORY_USERPTR 2u
+#define V4L2_MEMORY_DMABUF 3u
+
+#define V4L2_FIELD_NONE 1u
+#define V4L2_INPUT_TYPE_CAMERA 2u
+#define V4L2_FRMSIZE_TYPE_DISCRETE 1u
+#define V4L2_FRMIVAL_TYPE_DISCRETE 1u
+#define V4L2_PRIORITY_NORMAL 2u
+
+#define V4L2_BUF_FLAG_MAPPED 0x00000001u
+#define V4L2_BUF_FLAG_QUEUED 0x00000002u
+#define V4L2_BUF_FLAG_DONE 0x00000004u
+#define V4L2_BUF_FLAG_KEYFRAME 0x00000008u
+#define V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC 0x00002000u
+
+#define V4L2_COLORSPACE_SRGB 8u
+#define V4L2_YCBCR_ENC_601 1u
+#define V4L2_QUANTIZATION_FULL_RANGE 2u
+#define V4L2_XFER_FUNC_SRGB 8u
+
+#define V4L2_PIX_FMT_NV12 0x3231564eu   /* 'NV12' */
+#define V4L2_PIX_FMT_YUYV 0x56595559u   /* 'YUYV' */
+#define V4L2_PIX_FMT_MJPEG 0x47504a4du  /* 'MJPG' */
+
+#define V4L2_NR_QUERYCAP 0
+#define V4L2_NR_ENUM_FMT 2
+#define V4L2_NR_G_FMT 4
+#define V4L2_NR_S_FMT 5
+#define V4L2_NR_REQBUFS 8
+#define V4L2_NR_QUERYBUF 9
+#define V4L2_NR_G_FBUF 10
+#define V4L2_NR_S_FBUF 11
+#define V4L2_NR_OVERLAY 14
+#define V4L2_NR_QBUF 15
+#define V4L2_NR_EXPBUF 16
+#define V4L2_NR_DQBUF 17
+#define V4L2_NR_STREAMON 18
+#define V4L2_NR_STREAMOFF 19
+#define V4L2_NR_G_PARM 21
+#define V4L2_NR_S_PARM 22
+#define V4L2_NR_G_STD 23
+#define V4L2_NR_S_STD 24
+#define V4L2_NR_ENUMSTD 25
+#define V4L2_NR_ENUMINPUT 26
+#define V4L2_NR_G_CTRL 27
+#define V4L2_NR_S_CTRL 28
+#define V4L2_NR_QUERYCTRL 36
+#define V4L2_NR_G_INPUT 38
+#define V4L2_NR_S_INPUT 39
+#define V4L2_NR_G_PRIORITY 67
+#define V4L2_NR_S_PRIORITY 68
+#define V4L2_NR_LOG_STATUS 70
+#define V4L2_NR_TRY_FMT 64
+#define V4L2_NR_ENUM_FRAMESIZES 74
+#define V4L2_NR_ENUM_FRAMEINTERVALS 75
+#define V4L2_NR_DQEVENT 89
+#define V4L2_NR_SUBSCRIBE_EVENT 90
+#define V4L2_NR_UNSUBSCRIBE_EVENT 91
+#define V4L2_NR_CREATE_BUFS 92
+#define V4L2_NR_PREPARE_BUF 93
+
+#define V4L2_IOC_NR(cmd) ((unsigned) (cmd) & 0xffu)
+#define V4L2_IOC_TYPE(cmd) (((unsigned) (cmd) >> 8) & 0xffu)
+#define V4L2_IOC_SIZE(cmd) (((unsigned) (cmd) >> 16) & 0x3fffu)
+#define V4L2_IOC_TYPE_VIDEO 'V'
+
+// 32 buffers is the usual V4L2 ceiling and more than ffmpeg or v4l2-ctl asks
+// for (4 and 4). A guest cannot ask the app to hold more than this.
+#define VIDEO_MAX_BUFFERS 32
+
+#define VIDEO_DEFAULT_WIDTH 640
+#define VIDEO_DEFAULT_HEIGHT 480
+#define VIDEO_DEFAULT_FPS 30.0
+
+// ---- guest struct marshalling -----------------------------------------------
+//
+// Both layouts here are little-endian, so fields are copied by offset. The
+// sizes differ: struct v4l2_buffer is 68 bytes on i386 and 88 on a 64-bit
+// guest, because its timestamp is two longs, and the union after `memory` is
+// aligned to the guest's pointer size.
+
+struct aok_v4l2_buffer {
+    uint32_t index;
+    uint32_t type;
+    uint32_t bytesused;
+    uint32_t flags;
+    uint32_t field;
+    uint64_t timestamp_sec;
+    uint64_t timestamp_usec;
+    uint32_t sequence;
+    uint32_t memory;
+    uint64_t offset;
+    uint32_t length;
+};
+
+static uint32_t video_rd32(const void *p) {
+    uint32_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static uint64_t video_rd64(const void *p) {
+    uint64_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static void video_wr32(void *p, uint32_t value) {
+    memcpy(p, &value, sizeof(value));
+}
+
+static void video_wr64(void *p, uint64_t value) {
+    memcpy(p, &value, sizeof(value));
+}
+
+static size_t video_buffer_guest_size(BOOL is32) {
+    return is32 ? 68 : 88;
+}
+
+static void video_buffer_from_guest(const void *arg, size_t size, BOOL is32,
+                                    struct aok_v4l2_buffer *out) {
+    const uint8_t *p = arg;
+    memset(out, 0, sizeof(*out));
+    if (size < video_buffer_guest_size(is32))
+        return;
+    out->index = video_rd32(p + 0);
+    out->type = video_rd32(p + 4);
+    out->bytesused = video_rd32(p + 8);
+    out->flags = video_rd32(p + 12);
+    out->field = video_rd32(p + 16);
+    if (is32) {
+        out->timestamp_sec = video_rd32(p + 20);
+        out->timestamp_usec = video_rd32(p + 24);
+        out->sequence = video_rd32(p + 44);
+        out->memory = video_rd32(p + 48);
+        out->offset = video_rd32(p + 52);
+        out->length = video_rd32(p + 56);
+    } else {
+        out->timestamp_sec = video_rd64(p + 24);
+        out->timestamp_usec = video_rd64(p + 32);
+        out->sequence = video_rd32(p + 56);
+        out->memory = video_rd32(p + 60);
+        out->offset = video_rd64(p + 64);
+        out->length = video_rd32(p + 72);
+    }
+}
+
+static void video_buffer_to_guest(void *arg, size_t size, BOOL is32,
+                                  const struct aok_v4l2_buffer *in) {
+    uint8_t *p = arg;
+    if (size < video_buffer_guest_size(is32))
+        return;
+    video_wr32(p + 0, in->index);
+    video_wr32(p + 4, in->type);
+    video_wr32(p + 8, in->bytesused);
+    video_wr32(p + 12, in->flags);
+    video_wr32(p + 16, in->field);
+    if (is32) {
+        video_wr32(p + 20, (uint32_t) in->timestamp_sec);
+        video_wr32(p + 24, (uint32_t) in->timestamp_usec);
+        video_wr32(p + 44, in->sequence);
+        video_wr32(p + 48, in->memory);
+        video_wr32(p + 52, (uint32_t) in->offset);
+        video_wr32(p + 56, in->length);
+    } else {
+        video_wr64(p + 24, in->timestamp_sec);
+        video_wr64(p + 32, in->timestamp_usec);
+        video_wr32(p + 56, in->sequence);
+        video_wr32(p + 60, in->memory);
+        video_wr64(p + 64, in->offset);
+        video_wr32(p + 72, in->length);
+    }
+}
+
+// struct v4l2_format: type at 0, struct v4l2_pix_format at 4. True for every
+// ABI this device serves; only the union's tail differs, and nothing here
+// writes past xfer_func.
+#define V4L2_FORMAT_PIX_OFFSET 4
+#define V4L2_FORMAT_MIN_SIZE 52
+
+// ---- pixel conversion -------------------------------------------------------
+//
+// AVCapture hands back 32BGRA. NV12 and YUYV are computed here (the guest asked
+// for them by name, and generating them from BGRA is what "software conversion"
+// means for this device), and MJPEG is the system JPEG encoder fed the same
+// BGRA, so all three paths start from one buffer.
+
+static inline uint8_t video_clamp8(int value) {
+    if (value < 0)
+        return 0;
+    if (value > 255)
+        return 255;
+    return (uint8_t) value;
+}
+
+// Full-range BT.601, which is what the device reports through
+// V4L2_QUANTIZATION_FULL_RANGE and V4L2_YCBCR_ENC_601.
+static void video_bgra_to_nv12(const uint8_t *src, size_t srcStride,
+                               int width, int height, uint8_t *dst) {
+    uint8_t *yPlane = dst;
+    uint8_t *uvPlane = dst + (size_t) width * height;
+
+    for (int y = 0; y < height; y++) {
+        const uint8_t *row = src + (size_t) y * srcStride;
+        uint8_t *out = yPlane + (size_t) y * width;
+        for (int x = 0; x < width; x++) {
+            int b = row[x * 4 + 0], g = row[x * 4 + 1], r = row[x * 4 + 2];
+            out[x] = video_clamp8((77 * r + 150 * g + 29 * b + 128) >> 8);
+        }
+    }
+
+    for (int y = 0; y + 1 < height; y += 2) {
+        const uint8_t *row0 = src + (size_t) y * srcStride;
+        const uint8_t *row1 = row0 + srcStride;
+        uint8_t *out = uvPlane + (size_t) (y / 2) * width;
+        for (int x = 0; x + 1 < width; x += 2) {
+            int r = row0[x * 4 + 2] + row0[(x + 1) * 4 + 2] +
+                    row1[x * 4 + 2] + row1[(x + 1) * 4 + 2];
+            int g = row0[x * 4 + 1] + row0[(x + 1) * 4 + 1] +
+                    row1[x * 4 + 1] + row1[(x + 1) * 4 + 1];
+            int b = row0[x * 4 + 0] + row0[(x + 1) * 4 + 0] +
+                    row1[x * 4 + 0] + row1[(x + 1) * 4 + 0];
+            int u = ((-43 * r - 85 * g + 128 * b) >> 10) + 128;
+            int v = ((128 * r - 107 * g - 21 * b) >> 10) + 128;
+            out[x] = video_clamp8(u);
+            out[x + 1] = video_clamp8(v);
+        }
+    }
+}
+
+static void video_bgra_to_yuyv(const uint8_t *src, size_t srcStride,
+                               int width, int height, uint8_t *dst) {
+    for (int y = 0; y < height; y++) {
+        const uint8_t *row = src + (size_t) y * srcStride;
+        uint8_t *out = dst + (size_t) y * width * 2;
+        for (int x = 0; x + 1 < width; x += 2) {
+            int b0 = row[x * 4 + 0], g0 = row[x * 4 + 1], r0 = row[x * 4 + 2];
+            int b1 = row[(x + 1) * 4 + 0], g1 = row[(x + 1) * 4 + 1], r1 = row[(x + 1) * 4 + 2];
+            int y0 = (77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8;
+            int y1 = (77 * r1 + 150 * g1 + 29 * b1 + 128) >> 8;
+            int r = (r0 + r1) >> 1, g = (g0 + g1) >> 1, b = (b0 + b1) >> 1;
+            int u = ((-43 * r - 85 * g + 128 * b) >> 8) + 128;
+            int v = ((128 * r - 107 * g - 21 * b) >> 8) + 128;
+            out[(x / 2) * 4 + 0] = video_clamp8(y0);
+            out[(x / 2) * 4 + 1] = video_clamp8(u);
+            out[(x / 2) * 4 + 2] = video_clamp8(y1);
+            out[(x / 2) * 4 + 3] = video_clamp8(v);
+        }
+    }
+}
+
+// The system JPEG encoder, quality chosen once: high enough that a frame is
+// still a photograph, low enough that a phone can do it at 30 fps.
+static NSData *video_bgra_to_jpeg(const uint8_t *src, size_t srcStride,
+                                  int width, int height) {
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, src, 0, NULL);
+    // CGImageCreate reads through the provider for the lifetime of the image,
+    // which is this function: the caller's pixel buffer stays locked until we
+    // return, and CVPixelBuffer's memory does not move while locked.
+    CGImageRef image = CGImageCreate((size_t) width, (size_t) height, 8, 32,
+                                     srcStride, colorSpace,
+                                     kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+                                     provider, NULL, false, kCGRenderingIntentDefault);
+    NSData *result = nil;
+    if (image != NULL) {
+        NSMutableData *data = [NSMutableData data];
+        CGImageDestinationRef destination =
+            CGImageDestinationCreateWithData((__bridge CFMutableDataRef) data,
+                                             CFSTR("public.jpeg"), 1, NULL);
+        if (destination != NULL) {
+            NSDictionary *properties = @{
+                (__bridge NSString *) kCGImageDestinationLossyCompressionQuality : @0.72,
+            };
+            CGImageDestinationAddImage(destination, image,
+                                       (__bridge CFDictionaryRef) properties);
+            if (CGImageDestinationFinalize(destination))
+                result = data;
+            CFRelease(destination);
+        }
+        CGImageRelease(image);
+    }
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(colorSpace);
+    return result;
+}
+
+// ---- the per-fd state -------------------------------------------------------
+
+typedef struct {
+    bool queued;      // QBUF done: the driver may fill it
+    bool filled;      // filled and waiting for DQBUF
+    bool filling;     // a frame is being written into it right now
+    uint32_t bytesused;
+    uint32_t sequence;
+    struct timespec timestamp;
+} video_buffer_state;
+
+@interface CameraDeviceFile : NSObject <CameraCaptureListener> {
+    lock_t _lock;
+    cond_t _frameReady;
+    cond_t _readReady;
+
+    int _hostFD;
+    uint32_t requestedBuffers;
+    size_t _sizeimage;
+    size_t _stride;
+    video_buffer_state *_buffers;
+
+    BOOL _streaming;
+    BOOL _error;
+    uint32_t _sequence;
+    uint64_t _dropped;
+
+    // The next whole frame for read(), consumed only by a read that is big
+    // enough for it: a JPEG split across two read() calls is not a JPEG, and
+    // ffmpeg's v4l2 demuxer takes one read as one packet.
+    NSData *_readFrame;
+    NSMutableData *_scratch;
+}
+
+@property (nonatomic, assign) struct fd *guestFD;
+@property (nonatomic, assign) uint32_t bufferCount;
+@property (nonatomic, assign) CameraCapturePosition position;
+@property (nonatomic, assign) uint32_t pixelFormat;
+@property (nonatomic, assign) int width;
+@property (nonatomic, assign) int height;
+@property (nonatomic, assign) double frameRate;
+
+- (int)attach;
+- (void)detach;
+
+- (int)configureWidth:(int)width height:(int)height
+           pixelFormat:(uint32_t)pixelFormat
+              outWidth:(int *)outWidth outHeight:(int *)outHeight;
+- (size_t)sizeImage;
+- (size_t)bufferStride;
+
+- (int)requestBuffers:(uint32_t)count memory:(uint32_t)memory;
+- (int)queryBuffer:(struct aok_v4l2_buffer *)buffer;
+- (int)queueBuffer:(const struct aok_v4l2_buffer *)buffer;
+- (int)dequeueBuffer:(struct aok_v4l2_buffer *)buffer
+         nonBlocking:(BOOL)nonBlocking;
+- (BOOL)holdsGuestFD:(struct fd *)fd;
+- (void)forgetGuestFD:(struct fd *)fd;
+- (uint32_t)buffersGranted;
+- (int)startStreaming;
+- (int)stopStreaming;
+
+- (int)mapOffset:(off_t)offset intoMem:(struct mem *)mem
+            page:(page_t)start pages:(pages_t)pages
+            prot:(int)prot flags:(int)flags;
+
+- (ssize_t)readInto:(void *)buffer size:(size_t)size
+        nonBlocking:(BOOL)nonBlocking;
+- (int)pollMask;
+@end
+
+@implementation CameraDeviceFile
+
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        lock_init(&_lock, "camera_device\0");
+        cond_init(&_frameReady);
+        cond_init(&_readReady);
+        _hostFD = -1;
+        _pixelFormat = V4L2_PIX_FMT_MJPEG;
+        _width = VIDEO_DEFAULT_WIDTH;
+        _height = VIDEO_DEFAULT_HEIGHT;
+        _frameRate = VIDEO_DEFAULT_FPS;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self freeBuffers];
+    cond_destroy(&_frameReady);
+    cond_destroy(&_readReady);
+}
+
+- (void)freeBuffers {
+    if (_hostFD >= 0) {
+        close(_hostFD);
+        _hostFD = -1;
+    }
+    free(_buffers);
+    _buffers = NULL;
+    requestedBuffers = 0;
+}
+
+- (int)attach {
+    if (![CameraCapture hardwareAvailableForPosition:self.position])
+        return _ENODEV;
+    int err = [CameraCapture.sharedCapture startWithPosition:self.position
+                                                     width:self.width
+                                                    height:self.height
+                                                 frameRate:self.frameRate
+                                                  listener:self];
+    if (err < 0)
+        return err;
+    // Adopt what the camera actually chose; the first S_FMT or G_FMT must
+    // answer from that, not from the request.
+    self.width = CameraCapture.sharedCapture.width;
+    self.height = CameraCapture.sharedCapture.height;
+    self.frameRate = CameraCapture.sharedCapture.frameRate;
+    return 0;
+}
+
+- (void)detach {
+    [CameraCapture.sharedCapture releaseCapture:self];
+}
+
+// Accessors for the C-side helpers, which are not the class and may not touch
+// its ivars directly.
+- (BOOL)holdsGuestFD:(struct fd *)fd {
+    // fd->data is read here without the lock on the descriptor's side: the
+    // only writer is close(), which clears it, so a reader that is inside the
+    // lock sees the clear and one that is not yet does not depend on it.
+    return self.guestFD == fd && fd->data != NULL;
+}
+
+- (void)forgetGuestFD:(struct fd *)fd {
+    lock(&_lock, 0);
+    if (self.guestFD == fd)
+        self.guestFD = NULL;
+    unlock(&_lock);
+}
+
+- (uint32_t)buffersGranted {
+    lock(&_lock, 0);
+    uint32_t count = _hostFD >= 0 ? self.bufferCount : 0;
+    unlock(&_lock);
+    return count;
+}
+
+#pragma mark - Geometry
+
+- (size_t)sizeImage {
+    size_t pixels = (size_t) self.width * (size_t) self.height;
+    switch (self.pixelFormat) {
+        case V4L2_PIX_FMT_NV12:
+            return pixels * 3 / 2;
+        case V4L2_PIX_FMT_YUYV:
+            return pixels * 2;
+        case V4L2_PIX_FMT_MJPEG:
+        default:
+            // A JPEG's upper bound is the raw 4:2:0 size plus headers; 2
+            // bytes per pixel is the bound ffmpeg itself assumes for V4L2.
+            return pixels * 2;
+    }
+}
+
+- (size_t)bufferStride {
+    size_t size = [self sizeImage];
+    size_t page = (size_t) PAGE_SIZE;
+    return (size + page - 1) / page * page;
+}
+
+- (size_t)bytesPerLine {
+    switch (self.pixelFormat) {
+        case V4L2_PIX_FMT_NV12:
+            return (size_t) self.width;
+        case V4L2_PIX_FMT_YUYV:
+            return (size_t) self.width * 2;
+        default:
+            return 0;
+    }
+}
+
+- (int)configureWidth:(int)width height:(int)height
+           pixelFormat:(uint32_t)pixelFormat
+              outWidth:(int *)outWidth outHeight:(int *)outHeight {
+    if (pixelFormat != V4L2_PIX_FMT_NV12 && pixelFormat != V4L2_PIX_FMT_YUYV &&
+            pixelFormat != V4L2_PIX_FMT_MJPEG)
+        return _EINVAL;
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
+        return _EINVAL;
+    // The conversions all work on pairs and rows; an odd size is not something
+    // this device can produce.
+    if ((width & 1) != 0 || (height & 1) != 0)
+        return _EINVAL;
+
+    lock(&_lock, 0);
+    if (_streaming) {
+        unlock(&_lock);
+        return _EBUSY;
+    }
+    BOOL unchanged = (width == self.width && height == self.height &&
+                      pixelFormat == self.pixelFormat);
+    unlock(&_lock);
+
+    int actualWidth = width, actualHeight = height;
+    if (!unchanged) {
+        int err = [CameraCapture.sharedCapture reconfigureWidth:width
+                                                         height:height
+                                                       outWidth:&actualWidth
+                                                      outHeight:&actualHeight];
+        if (err < 0)
+            return err;
+    }
+
+    lock(&_lock, 0);
+    self.width = actualWidth;
+    self.height = actualHeight;
+    self.pixelFormat = pixelFormat;
+    // V4L2 frees the buffers when the format changes; the guest has to
+    // REQBUFS again, and its old mappings stop being the device's.
+    [self freeBuffers];
+    _readFrame = nil;
+    // V4L2 drops the stream on an S_FMT too: a buffer table that no longer
+    // exists cannot be streaming.
+    _streaming = NO;
+    notify(&_frameReady);
+    unlock(&_lock);
+
+    if (outWidth != NULL)
+        *outWidth = actualWidth;
+    if (outHeight != NULL)
+        *outHeight = actualHeight;
+    return 0;
+}
+
+#pragma mark - Buffers
+
+- (int)requestBuffers:(uint32_t)count memory:(uint32_t)memory {
+    if (memory != V4L2_MEMORY_MMAP)
+        return _EINVAL;   // USERPTR and DMABUF are not offered
+
+    lock(&_lock, 0);
+    if (_streaming) {
+        unlock(&_lock);
+        return _EBUSY;
+    }
+    [self freeBuffers];
+    if (count == 0) {
+        unlock(&_lock);
+        return 0;
+    }
+    if (count > VIDEO_MAX_BUFFERS)
+        count = VIDEO_MAX_BUFFERS;
+
+    int hostFD = host_unlinked_tmpfd();
+    if (hostFD < 0) {
+        unlock(&_lock);
+        return hostFD;
+    }
+    size_t sizeimage = [self sizeImage];
+    size_t stride = [self bufferStride];
+    if (ftruncate(hostFD, (off_t) (stride * count)) != 0) {
+        close(hostFD);
+        unlock(&_lock);
+        return _ENOSPC;
+    }
+    video_buffer_state *buffers = calloc(count, sizeof(*buffers));
+    if (buffers == NULL) {
+        close(hostFD);
+        unlock(&_lock);
+        return _ENOMEM;
+    }
+    _hostFD = hostFD;
+    _buffers = buffers;
+    requestedBuffers = count;
+    _sizeimage = sizeimage;
+    _stride = stride;
+    _sequence = 0;
+    _dropped = 0;
+    unlock(&_lock);
+    return 0;
+}
+
+- (int)queryBuffer:(struct aok_v4l2_buffer *)buffer {
+    lock(&_lock, 0);
+    if (_hostFD < 0 || buffer->index >= self.bufferCount) {
+        unlock(&_lock);
+        return _EINVAL;
+    }
+    buffer->bytesused = 0;
+    buffer->flags = V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+    buffer->field = V4L2_FIELD_NONE;
+    buffer->memory = V4L2_MEMORY_MMAP;
+    buffer->offset = (uint64_t) buffer->index * _stride;
+    buffer->length = (uint32_t) _sizeimage;
+    unlock(&_lock);
+    return 0;
+}
+
+- (int)queueBuffer:(const struct aok_v4l2_buffer *)buffer {
+    lock(&_lock, 0);
+    if (_hostFD < 0 || buffer->index >= self.bufferCount || buffer->memory != V4L2_MEMORY_MMAP) {
+        unlock(&_lock);
+        return _EINVAL;
+    }
+    video_buffer_state *state = &_buffers[buffer->index];
+    if (state->queued || state->filling) {
+        unlock(&_lock);
+        return _EINVAL;
+    }
+    state->queued = YES;
+    state->filled = NO;
+    state->bytesused = 0;
+    unlock(&_lock);
+    return 0;
+}
+
+- (int)dequeueBuffer:(struct aok_v4l2_buffer *)buffer nonBlocking:(BOOL)nonBlocking {
+    for (;;) {
+        lock(&_lock, 0);
+        if (_error) {
+            unlock(&_lock);
+            return _EIO;
+        }
+        if (!_streaming) {
+            unlock(&_lock);
+            return _EINVAL;
+        }
+        int found = -1;
+        for (uint32_t i = 0; i < self.bufferCount; i++) {
+            if (_buffers[i].filled) {
+                found = (int) i;
+                break;
+            }
+        }
+        if (found >= 0) {
+            video_buffer_state *state = &_buffers[found];
+            buffer->index = (uint32_t) found;
+            buffer->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buffer->bytesused = state->bytesused;
+            buffer->flags = V4L2_BUF_FLAG_DONE | V4L2_BUF_FLAG_KEYFRAME |
+                            V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+            buffer->field = V4L2_FIELD_NONE;
+            buffer->sequence = state->sequence;
+            buffer->memory = V4L2_MEMORY_MMAP;
+            buffer->offset = (uint64_t) found * _stride;
+            buffer->length = (uint32_t) _sizeimage;
+            buffer->timestamp_sec = (uint64_t) state->timestamp.tv_sec;
+            buffer->timestamp_usec = (uint64_t) (state->timestamp.tv_nsec / 1000);
+            state->filled = NO;
+            state->queued = NO;
+            state->bytesused = 0;
+            unlock(&_lock);
+            return 0;
+        }
+        if (nonBlocking) {
+            unlock(&_lock);
+            return _EAGAIN;
+        }
+        // The capture queue wakes this with a frame, or with the session's
+        // stop. wait_for releases the lock, so frames land meanwhile.
+        int err = wait_for(&_frameReady, &_lock, NULL);
+        unlock(&_lock);
+        if (err < 0)
+            return err;
+    }
+}
+
+- (int)startStreaming {
+    lock(&_lock, 0);
+    if (_hostFD < 0 || self.bufferCount == 0) {
+        unlock(&_lock);
+        return _EINVAL;
+    }
+    assert(!_streaming);
+    _streaming = YES;
+    _error = NO;
+    unlock(&_lock);
+
+    // The session may have been interrupted by the app going to the
+    // background; STREAMON is where a guest asks for frames again.
+    if (!CameraCapture.sharedCapture.isRunning)
+        return [CameraCapture.sharedCapture resume];
+    return 0;
+}
+
+- (int)stopStreaming {
+    lock(&_lock, 0);
+    _streaming = NO;
+    for (uint32_t i = 0; i < self.bufferCount; i++) {
+        _buffers[i].queued = NO;
+        _buffers[i].filled = NO;
+        _buffers[i].bytesused = 0;
+    }
+    notify(&_frameReady);
+    unlock(&_lock);
+    return 0;
+}
+
+- (int)mapOffset:(off_t)offset intoMem:(struct mem *)mem
+            page:(page_t)start pages:(pages_t)pages
+            prot:(int)prot flags:(int)flags {
+    lock(&_lock, 0);
+    if (_hostFD < 0 || offset < 0 || _stride == 0 ||
+            (uint64_t) offset % _stride != 0 ||
+            (uint64_t) offset / _stride >= self.bufferCount) {
+        unlock(&_lock);
+        return _EINVAL;
+    }
+    if (prot & P_WRITE) {
+        // A V4L2 capture buffer is filled by the driver, not by the guest: a
+        // writable mapping would let a program scribble over frames the
+        // camera is writing.
+        unlock(&_lock);
+        return _EACCES;
+    }
+    int hostFD = _hostFD;
+    unlock(&_lock);
+    // The host file outlives this call: the guest's mapping holds a reference
+    // of its own, which is why REQBUFS can close the descriptor and the frames
+    // stay visible to whoever mapped them. close() unmaps whatever the guest
+    // still has mapped (kernel/mmap.c), so the host file is free then.
+    return host_fd_mmap(hostFD, mem, start, pages, offset, prot, flags);
+}
+
+
+#pragma mark - read()
+
+- (ssize_t)readInto:(void *)buffer size:(size_t)size nonBlocking:(BOOL)nonBlocking {
+    if (size == 0)
+        return 0;
+    for (;;) {
+        lock(&_lock, 0);
+        if (_error) {
+            unlock(&_lock);
+            return _EIO;
+        }
+        if (self.pixelFormat != V4L2_PIX_FMT_MJPEG) {
+            unlock(&_lock);
+            // read() is the MJPEG path; NV12 and YUYV need buffers and
+            // STREAMON. That is what the documentation promises.
+            return _EINVAL;
+        }
+        if (_readFrame != nil) {
+            // Whole frames only, and in order: the frame is handed over only
+            // to a read with room for all of it. One too small gets _E2BIG --
+            // the same answer Linux's compression-free capture drivers give
+            // for a buffer smaller than the frame -- and the frame stays for
+            // the read that has room.
+            NSUInteger frameLength = _readFrame.length;
+            if (size < frameLength) {
+                unlock(&_lock);
+                return _E2BIG;
+            }
+            NSData *frame = _readFrame;
+            _readFrame = nil;
+            unlock(&_lock);
+            memcpy(buffer, frame.bytes, frameLength);
+            return (ssize_t) frameLength;
+        }
+        if (nonBlocking) {
+            unlock(&_lock);
+            return _EAGAIN;
+        }
+        int err = wait_for(&_readReady, &_lock, NULL);
+        unlock(&_lock);
+        if (err < 0)
+            return err;
+    }
+}
+
+- (int)pollMask {
+    int mask = 0;
+    lock(&_lock, 0);
+    if (_error) {
+        mask = POLL_READ | POLL_ERR;
+    } else if (_readFrame != nil) {
+        mask |= POLL_READ;
+    } else if (_streaming) {
+        for (uint32_t i = 0; i < self.bufferCount; i++) {
+            if (_buffers[i].filled) {
+                mask |= POLL_READ;
+                break;
+            }
+        }
+    }
+    unlock(&_lock);
+    return mask;
+}
+
+#pragma mark - Frames
+
+- (void)cameraCapture:(CameraCapture *)capture
+    didProducePixelBuffer:(CVPixelBufferRef)pixelBuffer {
+    (void) capture;
+    int width = (int) CVPixelBufferGetWidth(pixelBuffer);
+    int height = (int) CVPixelBufferGetHeight(pixelBuffer);
+    if (width <= 0 || height <= 0)
+        return;
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+        return;
+    const uint8_t *base = CVPixelBufferGetBaseAddress(pixelBuffer);
+    size_t srcStride = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    if (base == NULL) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+
+    uint32_t format;
+    int expectedWidth, expectedHeight;
+    BOOL streaming, error;
+    lock(&_lock, 0);
+    format = self.pixelFormat;
+    expectedWidth = self.width;
+    expectedHeight = self.height;
+    streaming = _streaming;
+    error = _error;
+    unlock(&_lock);
+
+    // A frame in flight while S_FMT reconfigures is not the size the guest
+    // asked for; dropping it is what a driver does with a stale buffer.
+    if (error || width != expectedWidth || height != expectedHeight) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+
+    NSData *jpeg = nil;
+    NSMutableData *scratch = nil;
+    size_t length = 0;
+    if (format == V4L2_PIX_FMT_MJPEG) {
+        jpeg = video_bgra_to_jpeg(base, srcStride, width, height);
+        if (jpeg == nil) {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+            return;
+        }
+    } else {
+        size_t needed = format == V4L2_PIX_FMT_NV12
+            ? (size_t) width * height * 3 / 2
+            : (size_t) width * height * 2;
+        if (_scratch == nil || _scratch.length < needed)
+            _scratch = [NSMutableData dataWithLength:needed];
+        if (format == V4L2_PIX_FMT_NV12)
+            video_bgra_to_nv12(base, srcStride, width, height, _scratch.mutableBytes);
+        else
+            video_bgra_to_yuyv(base, srcStride, width, height, _scratch.mutableBytes);
+        scratch = _scratch;
+        length = needed;
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+    BOOL wake = NO;
+    lock(&_lock, 0);
+    if (!_error) {
+        if (streaming && _hostFD >= 0) {
+            int found = -1;
+            for (uint32_t i = 0; i < self.bufferCount; i++) {
+                if (_buffers[i].queued && !_buffers[i].filled && !_buffers[i].filling) {
+                    found = (int) i;
+                    break;
+                }
+            }
+            if (found < 0) {
+                _dropped++;
+            } else {
+                video_buffer_state *state = &_buffers[found];
+                const void *bytes = jpeg != nil ? jpeg.bytes : scratch.bytes;
+                size_t frameLength = jpeg != nil ? jpeg.length : length;
+                if (frameLength > _sizeimage)
+                    frameLength = _sizeimage;
+                // pwrite under the lock: the descriptor must not be closed by
+                // REQBUFS/close while this frame is going into it.
+                ssize_t wrote = pwrite(_hostFD, bytes, frameLength,
+                                       (off_t) found * (off_t) _stride);
+                if (wrote != (ssize_t) frameLength) {
+                    _dropped++;
+                } else {
+                    state->bytesused = (uint32_t) frameLength;
+                    state->sequence = _sequence++;
+                    clock_gettime(CLOCK_MONOTONIC, &state->timestamp);
+                    state->filled = YES;
+                    notify(&_frameReady);
+                    wake = YES;
+                }
+            }
+        } else if (format == V4L2_PIX_FMT_MJPEG && jpeg != nil) {
+            // One frame of backlog: a reader that fell behind gets the frame
+            // after it, not a queue of them, and the count says how many it
+            // missed. A read that has not taken the frame yet keeps it.
+            if (_readFrame != nil)
+                _dropped++;
+            _readFrame = jpeg;
+            notify(&_readReady);
+            wake = YES;
+        } else {
+            _dropped++;
+        }
+    }
+    unlock(&_lock);
+
+    // The contract poll_wakeup has: no core lock held, and a poller that wakes
+    // re-reads the state under its own.
+    if (wake && self.guestFD != NULL)
+        poll_wakeup(self.guestFD, POLL_READ);
+}
+
+- (void)cameraCaptureDidStop:(CameraCapture *)capture {
+    (void) capture;
+    lock(&_lock, 0);
+    _error = YES;
+    _streaming = NO;
+    notify(&_frameReady);
+    notify(&_readReady);
+    unlock(&_lock);
+    if (self.guestFD != NULL)
+        poll_wakeup(self.guestFD, POLL_READ | POLL_ERR);
+}
+
+- (void)cameraCaptureDidStart:(CameraCapture *)capture {
+    (void) capture;
+    lock(&_lock, 0);
+    _error = NO;
+    notify(&_frameReady);
+    notify(&_readReady);
+    unlock(&_lock);
+}
+
+@end
+
+// ---- the device -------------------------------------------------------------
+
+static int video_open(int major, int minor, struct fd *fd) {
+    (void) major;
+    CameraCapturePosition position;
+    if (minor == DEV_VIDEO_MINOR)
+        position = CameraCapturePositionBack;
+    else if (minor == DEV_VIDEO_FRONT_MINOR)
+        position = CameraCapturePositionFront;
+    else
+        return _ENODEV;
+    if (![CameraCapture hardwareAvailableForPosition:position])
+        return _ENODEV;
+
+    CameraDeviceFile *file = [CameraDeviceFile new];
+    if (file == nil)
+        return _ENOMEM;
+    file.guestFD = fd;
+    file.position = position;
+    int err = [file attach];
+    if (err < 0) {
+        file.guestFD = NULL;
+        return err;
+    }
+    fd->data = (void *) CFBridgingRetain(file);
+    return 0;
+}
+
+// The fd's file object, pinned for the caller. A sibling thread blocked in
+// ->read on this very descriptor can be inside the object when another thread
+// closes it, and close() clears fd->data; CFRetain-bridging under the object's
+// own lock and re-reading fd->data there is what orders the two. NULL when
+// close won first: the caller's read then sees _EIO, which is what a read
+// racing a close on the same description gets.
+static CameraDeviceFile *video_file_for(struct fd *fd) {
+    CameraDeviceFile *file = (__bridge CameraDeviceFile *) fd->data;
+    if (file == nil)
+        return nil;
+    CFTypeRef pinned = CFBridgingRetain(file);
+    if ([file holdsGuestFD:fd] == NO) {
+        CFBridgingRelease(pinned);
+        return nil;
+    }
+    return file;   // the caller releases with CFBridgingRelease((__bridge CFTypeRef) file)
+}
+
+static int video_close(struct fd *fd) {
+    void *retained = fd->data;
+    if (retained == NULL)
+        return 0;
+    CameraDeviceFile *file = (__bridge CameraDeviceFile *) retained;
+    // fd->data is cleared before the device is torn down, so a frame still
+    // arriving from the capture queue cannot poll_wakeup a descriptor that is
+    // no longer this device's, and a sibling read that has not yet taken its
+    // reference fails instead of starting from a cleared pointer.
+    [file forgetGuestFD:fd];
+    fd->data = NULL;
+    [file detach];
+    CFBridgingRelease(retained);
+    return 0;
+}
+
+static ssize_t video_read(struct fd *fd, void *buf, size_t bufsize) {
+    CameraDeviceFile *file = video_file_for(fd);
+    if (file == nil)
+        return _EIO;
+    ssize_t ret = [file readInto:buf size:bufsize nonBlocking:(fd->flags & O_NONBLOCK_) != 0];
+    CFBridgingRelease((__bridge CFTypeRef) file);
+    return ret;
+}
+
+static int video_poll(struct fd *fd) {
+    CameraDeviceFile *file = video_file_for(fd);
+    if (file == nil)
+        return POLL_ERR;
+    int mask = [file pollMask];
+    CFBridgingRelease((__bridge CFTypeRef) file);
+    return mask;
+}
+
+static int video_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages,
+                      off_t offset, int prot, int flags) {
+    CameraDeviceFile *file = video_file_for(fd);
+    if (file == nil)
+        return _EBADF;
+    int err = [file mapOffset:offset intoMem:mem page:start pages:pages prot:prot flags:flags];
+    CFBridgingRelease((__bridge CFTypeRef) file);
+    return err;
+}
+
+// The ioctl commands this device answers. Anything else is ENOTTY, which is
+// what a V4L2 program reads as "this device does not do that".
+static ssize_t video_ioctl_size(int cmd) {
+    if (V4L2_IOC_TYPE(cmd) != V4L2_IOC_TYPE_VIDEO)
+        return -1;
+    switch (V4L2_IOC_NR(cmd)) {
+        case V4L2_NR_QUERYCAP:
+        case V4L2_NR_ENUM_FMT:
+        case V4L2_NR_G_FMT:
+        case V4L2_NR_S_FMT:
+        case V4L2_NR_TRY_FMT:
+        case V4L2_NR_REQBUFS:
+        case V4L2_NR_QUERYBUF:
+        case V4L2_NR_QBUF:
+        case V4L2_NR_DQBUF:
+        case V4L2_NR_PREPARE_BUF:
+        case V4L2_NR_G_PARM:
+        case V4L2_NR_S_PARM:
+        case V4L2_NR_ENUMINPUT:
+        case V4L2_NR_G_INPUT:
+        case V4L2_NR_S_INPUT:
+        case V4L2_NR_ENUM_FRAMESIZES:
+        case V4L2_NR_ENUM_FRAMEINTERVALS:
+        case V4L2_NR_G_CTRL:
+        case V4L2_NR_S_CTRL:
+        case V4L2_NR_QUERYCTRL:
+        case V4L2_NR_STREAMON:
+        case V4L2_NR_STREAMOFF:
+        case V4L2_NR_G_PRIORITY:
+        case V4L2_NR_S_PRIORITY:
+        case V4L2_NR_EXPBUF:
+        case V4L2_NR_CREATE_BUFS:
+            return (ssize_t) V4L2_IOC_SIZE(cmd);
+        case V4L2_NR_LOG_STATUS:
+            return 0;
+    }
+    return -1;
+}
+
+static BOOL video_guest_is_32_bit(void) {
+    return current != NULL && guest_abi_desc(current->abi).pointer_size == 4;
+}
+
+static void video_write_pix_format(void *arg, size_t size,
+                                   const CameraDeviceFile *file) {
+    if (size < V4L2_FORMAT_MIN_SIZE)
+        return;
+    uint8_t *p = arg;
+    uint32_t pixelFormat = file.pixelFormat;
+    uint32_t bytesPerLine = (pixelFormat == V4L2_PIX_FMT_YUYV)
+        ? (uint32_t) file.width * 2
+        : (pixelFormat == V4L2_PIX_FMT_NV12 ? (uint32_t) file.width : 0);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 0, (uint32_t) file.width);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 4, (uint32_t) file.height);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 8, pixelFormat);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 12, V4L2_FIELD_NONE);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 16, bytesPerLine);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 20, (uint32_t) [file sizeImage]);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 24, V4L2_COLORSPACE_SRGB);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 28, 0);   // priv
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 32, 0);   // flags
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 36, V4L2_YCBCR_ENC_601);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 40, V4L2_QUANTIZATION_FULL_RANGE);
+    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 44, V4L2_XFER_FUNC_SRGB);
+}
+
+static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFile *file) {
+    if (V4L2_IOC_TYPE(cmd) != V4L2_IOC_TYPE_VIDEO)
+        return _ENOTTY;
+    unsigned nr = V4L2_IOC_NR(cmd);
+    size_t size = V4L2_IOC_SIZE(cmd);
+
+    switch (nr) {
+        case V4L2_NR_LOG_STATUS:
+            return 0;
+
+        case V4L2_NR_QUERYCAP: {
+            if (size < 104)
+                return _EINVAL;
+            uint8_t *p = arg;
+            memset(p, 0, 104);
+            snprintf((char *) p, 16, "aok");
+            snprintf((char *) p + 16, 32, "AOK Camera");
+            snprintf((char *) p + 48, 32, "aok:video%d",
+                     file.position == CameraCapturePositionFront ? 1 : 0);
+            uint32_t caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
+                            V4L2_CAP_READWRITE | V4L2_CAP_DEVICE_CAPS;
+            video_wr32(p + 80, (6u << 16) | (1u << 8));   // KERNEL_VERSION(6,1,0)
+            video_wr32(p + 84, caps);
+            video_wr32(p + 88, caps);
+            return 0;
+        }
+
+        case V4L2_NR_ENUM_FMT: {
+            if (size < 64)
+                return _EINVAL;
+            uint8_t *p = arg;
+            uint32_t index = video_rd32(p + 0);
+            uint32_t type = video_rd32(p + 4);
+            if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            static const struct {
+                uint32_t format;
+                const char *name;
+            } formats[] = {
+                {V4L2_PIX_FMT_NV12, "YUV 4:2:0 (NV12)"},
+                {V4L2_PIX_FMT_YUYV, "YUYV 4:2:2"},
+                {V4L2_PIX_FMT_MJPEG, "Motion-JPEG"},
+            };
+            if (index >= sizeof(formats) / sizeof(formats[0]))
+                return _EINVAL;
+            memset(p + 8, 0, 56);
+            snprintf((char *) p + 12, 32, "%s", formats[index].name);
+            video_wr32(p + 44, formats[index].format);
+            return 0;
+        }
+
+        case V4L2_NR_G_FMT: {
+            if (size < V4L2_FORMAT_MIN_SIZE)
+                return _EINVAL;
+            uint8_t *p = arg;
+            video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+            video_write_pix_format(arg, size, file);
+            return 0;
+        }
+
+        case V4L2_NR_S_FMT:
+        case V4L2_NR_TRY_FMT: {
+            if (size < V4L2_FORMAT_MIN_SIZE)
+                return _EINVAL;
+            uint8_t *p = arg;
+            uint32_t type = video_rd32(p + 0);
+            uint32_t pixelFormat = video_rd32(p + V4L2_FORMAT_PIX_OFFSET + 8);
+            int width = (int) video_rd32(p + V4L2_FORMAT_PIX_OFFSET + 0);
+            int height = (int) video_rd32(p + V4L2_FORMAT_PIX_OFFSET + 4);
+            if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            if (pixelFormat != V4L2_PIX_FMT_NV12 && pixelFormat != V4L2_PIX_FMT_YUYV &&
+                    pixelFormat != V4L2_PIX_FMT_MJPEG)
+                return _EINVAL;
+
+            if (nr == V4L2_NR_TRY_FMT) {
+                int actualWidth = width, actualHeight = height;
+                if (![CameraCapture.sharedCapture nearestSizeToWidth:width
+                                                              height:height
+                                                            outWidth:&actualWidth
+                                                           outHeight:&actualHeight])
+                    return _EINVAL;
+                // TRY_FMT changes nothing: the answer is built from the
+                // request, not written back into the live format.
+                CameraDeviceFile *trial = [CameraDeviceFile new];
+                trial.position = file.position;
+                trial.width = actualWidth;
+                trial.height = actualHeight;
+                trial.pixelFormat = pixelFormat;
+                video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+                video_write_pix_format(arg, size, trial);
+                return 0;
+            }
+
+            int actualWidth = width, actualHeight = height;
+            int err = [file configureWidth:width height:height
+                               pixelFormat:pixelFormat
+                                  outWidth:&actualWidth outHeight:&actualHeight];
+            if (err < 0)
+                return err;
+            video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+            video_write_pix_format(arg, size, file);
+            return 0;
+        }
+
+        case V4L2_NR_REQBUFS: {
+            if (size < 20)
+                return _EINVAL;
+            uint8_t *p = arg;
+            uint32_t count = video_rd32(p + 0);
+            uint32_t type = video_rd32(p + 4);
+            uint32_t memory = video_rd32(p + 8);
+            if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            int err = [file requestBuffers:count memory:memory];
+            if (err < 0)
+                return err;
+            video_wr32(p + 0, [file buffersGranted]);
+            return 0;
+        }
+
+        case V4L2_NR_QUERYBUF:
+        case V4L2_NR_PREPARE_BUF: {
+            BOOL is32 = video_guest_is_32_bit();
+            if (size < video_buffer_guest_size(is32))
+                return _EINVAL;
+            struct aok_v4l2_buffer buffer;
+            video_buffer_from_guest(arg, size, is32, &buffer);
+            if (buffer.type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            int err = [file queryBuffer:&buffer];
+            if (err < 0)
+                return err;
+            if (nr == V4L2_NR_QUERYBUF)
+                video_buffer_to_guest(arg, size, is32, &buffer);
+            return 0;
+        }
+
+        case V4L2_NR_QBUF: {
+            BOOL is32 = video_guest_is_32_bit();
+            if (size < video_buffer_guest_size(is32))
+                return _EINVAL;
+            struct aok_v4l2_buffer buffer;
+            video_buffer_from_guest(arg, size, is32, &buffer);
+            if (buffer.type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            return [file queueBuffer:&buffer];
+        }
+
+        case V4L2_NR_DQBUF: {
+            BOOL is32 = video_guest_is_32_bit();
+            if (size < video_buffer_guest_size(is32))
+                return _EINVAL;
+            struct aok_v4l2_buffer buffer;
+            video_buffer_from_guest(arg, size, is32, &buffer);
+            if (buffer.type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            int err = [file dequeueBuffer:&buffer
+                               nonBlocking:(fd->flags & O_NONBLOCK_) != 0];
+            if (err < 0)
+                return err;
+            video_buffer_to_guest(arg, size, is32, &buffer);
+            return 0;
+        }
+
+        case V4L2_NR_STREAMON:
+        case V4L2_NR_STREAMOFF: {
+            if (size < 4)
+                return _EINVAL;
+            uint32_t type = video_rd32(arg);
+            if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            return nr == V4L2_NR_STREAMON ? [file startStreaming] : [file stopStreaming];
+        }
+
+        case V4L2_NR_G_PARM:
+        case V4L2_NR_S_PARM: {
+            if (size < 20)
+                return _EINVAL;
+            uint8_t *p = arg;
+            uint32_t type = video_rd32(p + 0);
+            if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
+            if (nr == V4L2_NR_S_PARM) {
+                uint32_t numerator = video_rd32(p + 12);
+                uint32_t denominator = video_rd32(p + 16);
+                if (numerator == 0 || denominator == 0)
+                    return _EINVAL;
+                double rate = (double) denominator / (double) numerator;
+                // Zero means the capture is not this file's (closed under
+                // it, or the switch was turned off): there is no rate to
+                // set, and the answer below reports what is in effect.
+                double applied = [CameraCapture.sharedCapture setFrameRate:rate];
+                if (applied > 0)
+                    file.frameRate = applied;
+            }
+            video_wr32(p + 4, V4L2_CAP_TIMEPERFRAME);   // capture.capability
+            video_wr32(p + 8, 0);                       // capturemode
+            double rate = file.frameRate > 0 ? file.frameRate : VIDEO_DEFAULT_FPS;
+            video_wr32(p + 12, 1);                      // timeperframe.numerator
+            video_wr32(p + 16, (uint32_t) lround(rate));  // denominator
+            return 0;
+        }
+
+        case V4L2_NR_ENUMINPUT: {
+            if (size < 76)
+                return _EINVAL;
+            uint8_t *p = arg;
+            if (video_rd32(p + 0) != 0)
+                return _EINVAL;
+            memset(p, 0, 76);
+            NSString *name = [CameraCapture nameForPosition:file.position];
+            snprintf((char *) p + 4, 32, "%s", name.UTF8String ?: "Camera");
+            video_wr32(p + 36, V4L2_INPUT_TYPE_CAMERA);
+            return 0;
+        }
+
+        case V4L2_NR_G_INPUT:
+        case V4L2_NR_S_INPUT: {
+            if (size < 4)
+                return _EINVAL;
+            // One input per node: the node is the camera.
+            if (nr == V4L2_NR_S_INPUT && video_rd32(arg) != 0)
+                return _EINVAL;
+            video_wr32(arg, 0);
+            return 0;
+        }
+
+        case V4L2_NR_ENUM_FRAMESIZES: {
+            if (size < 44)
+                return _EINVAL;
+            uint8_t *p = arg;
+            uint32_t index = video_rd32(p + 0);
+            NSArray<NSValue *> *sizes = CameraCapture.sharedCapture.supportedFrameSizes;
+            if (index >= sizes.count)
+                return _EINVAL;
+            CGSize size = sizes[index].CGSizeValue;
+            memset(p + 8, 0, 36);
+            video_wr32(p + 8, V4L2_FRMSIZE_TYPE_DISCRETE);
+            video_wr32(p + 12, (uint32_t) size.width);
+            video_wr32(p + 16, (uint32_t) size.height);
+            return 0;
+        }
+
+        case V4L2_NR_ENUM_FRAMEINTERVALS: {
+            if (size < 52)
+                return _EINVAL;
+            uint8_t *p = arg;
+            if (video_rd32(p + 0) != 0)
+                return _EINVAL;
+            double max = CameraCapture.sharedCapture.maxFrameRate;
+            if (max <= 0)
+                max = VIDEO_DEFAULT_FPS;
+            memset(p + 16, 0, 36);
+            video_wr32(p + 16, V4L2_FRMIVAL_TYPE_DISCRETE);
+            video_wr32(p + 20, 1);
+            video_wr32(p + 24, (uint32_t) lround(max));
+            return 0;
+        }
+
+        case V4L2_NR_G_PRIORITY:
+            video_wr32(arg, V4L2_PRIORITY_NORMAL);
+            return 0;
+
+        case V4L2_NR_S_PRIORITY: {
+            uint32_t priority = video_rd32(arg);
+            if (priority > V4L2_PRIORITY_NORMAL)
+                return _EINVAL;
+            return 0;
+        }
+
+        // No controls, no tuner, no analog standard, no dmabuf export, no
+        // events: the answers a capture-only device gives.
+        case V4L2_NR_G_CTRL:
+        case V4L2_NR_S_CTRL:
+        case V4L2_NR_QUERYCTRL:
+        case V4L2_NR_G_STD:
+        case V4L2_NR_S_STD:
+        case V4L2_NR_ENUMSTD:
+        case V4L2_NR_EXPBUF:
+        case V4L2_NR_CREATE_BUFS:
+        case V4L2_NR_DQEVENT:
+        case V4L2_NR_SUBSCRIBE_EVENT:
+        case V4L2_NR_UNSUBSCRIBE_EVENT:
+        case V4L2_NR_G_FBUF:
+        case V4L2_NR_S_FBUF:
+        case V4L2_NR_OVERLAY:
+            return _EINVAL;
+    }
+    return _ENOTTY;
+}
+
+static int video_ioctl(struct fd *fd, int cmd, void *arg) {
+    CameraDeviceFile *file = video_file_for(fd);
+    if (file == nil)
+        return _EIO;
+    int err = video_ioctl_locked(fd, cmd, arg, file);
+    CFBridgingRelease((__bridge CFTypeRef) file);
+    return err;
+}
+
+const struct dev_ops video_dev = {
+    .fd.name = "videocapture",
+    .open = video_open,
+    .fd.read = video_read,
+    .fd.poll = video_poll,
+    .fd.mmap = video_mmap,
+    .fd.ioctl_size = video_ioctl_size,
+    .fd.ioctl = video_ioctl,
+    .fd.close = video_close,
+};

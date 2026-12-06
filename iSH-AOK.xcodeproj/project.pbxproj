@@ -258,6 +258,8 @@
 		C0A000012E00000100000050 /* AudioInput.m in Sources */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000041 /* AudioInput.m */; };
 		C0A000012E00000100000051 /* AudioCapture.m in Sources */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000043 /* AudioCapture.m */; };
 		C0A000012E00000100000052 /* MicDevice.m in Sources */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000045 /* MicDevice.m */; };
+		C0A000012E00000100000070 /* CameraCapture.m in Sources */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000072 /* CameraCapture.m */; };
+		C0A000012E00000100000073 /* CameraDevice.m in Sources */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000075 /* CameraDevice.m */; };
 		C0A000012E00000100000060 /* AudioALSA.m in Sources */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000063 /* AudioALSA.m */; };
 		C0A000012E00000100000003 /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000009 /* AudioToolbox.framework */; };
 		C0A000012E00000100000011 /* libz.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = C0A000012E00000100000010 /* libz.tbd */; };
@@ -840,6 +842,10 @@
 		C0A000012E00000100000045 /* MicDevice.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MicDevice.m; sourceTree = "<group>"; };
 		C0A000012E00000100000062 /* AudioALSA.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AudioALSA.h; sourceTree = "<group>"; };
 		C0A000012E00000100000063 /* AudioALSA.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AudioALSA.m; sourceTree = "<group>"; };
+		C0A000012E00000100000071 /* CameraCapture.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CameraCapture.h; sourceTree = "<group>"; };
+		C0A000012E00000100000072 /* CameraCapture.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = CameraCapture.m; sourceTree = "<group>"; };
+		C0A000012E00000100000074 /* CameraDevice.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CameraDevice.h; sourceTree = "<group>"; };
+		C0A000012E00000100000075 /* CameraDevice.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = CameraDevice.m; sourceTree = "<group>"; };
 		C0A000012E00000100000009 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
 		C0A000012E00000100000010 /* libz.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libz.tbd; path = usr/lib/libz.tbd; sourceTree = SDKROOT; };
 		C0A000012E00000100000020 /* libcompression.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libcompression.tbd; path = usr/lib/libcompression.tbd; sourceTree = SDKROOT; };
@@ -1103,6 +1109,10 @@
 				C0A000012E00000100000045 /* MicDevice.m */,
 				C0A000012E00000100000062 /* AudioALSA.h */,
 				C0A000012E00000100000063 /* AudioALSA.m */,
+				C0A000012E00000100000071 /* CameraCapture.h */,
+				C0A000012E00000100000072 /* CameraCapture.m */,
+				C0A000012E00000100000074 /* CameraDevice.h */,
+				C0A000012E00000100000075 /* CameraDevice.m */,
 				AA03AUDACT0000000000BB03 /* AudioActivity.h */,
 				AA02AUDACT0000000000BB02 /* AudioActivity.m */,
 				650B337222EA235C00B4C03E /* PasteboardDevice.h */,
@@ -2310,6 +2320,8 @@
 				C0A000012E00000100000051 /* AudioCapture.m in Sources */,
 				C0A000012E00000100000052 /* MicDevice.m in Sources */,
 				C0A000012E00000100000060 /* AudioALSA.m in Sources */,
+				C0A000012E00000100000070 /* CameraCapture.m in Sources */,
+				C0A000012E00000100000073 /* CameraDevice.m in Sources */,
 				AA01AUDACT0000000000BB01 /* AudioActivity.m in Sources */,
 				5DA0A8342AAE21D000397280 /* BatteryStatus.m in Sources */,
 				5D8CFA852B1198B300D50E57 /* RTCDevice.m in Sources */,
