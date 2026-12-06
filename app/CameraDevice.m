@@ -24,6 +24,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
+#import <Accelerate/Accelerate.h>
 #import <UIKit/UIKit.h>   // NSValue's CGSizeValue
 
 #include <math.h>
@@ -355,6 +356,56 @@ static NSData *video_bgra_to_jpeg(const uint8_t *src, size_t srcStride,
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(colorSpace);
     return result;
+}
+
+// The frame handler's input, normalised to packed BGRA. A camera that cannot
+// deliver 32BGRA hands back its native 420v (two planar Y and CbCr buffers)
+// instead, and every converter below takes one format, so the conversion
+// happens once, here. vImage, not VTImageRotation or a pixel transfer
+// session: those need iOS 16 and the app deploys to 15, and a 420v frame that
+// silently becomes nothing would be a camera that opens and never produces.
+static NSMutableData *video_frame_to_bgra(CVPixelBufferRef pixelBuffer) {
+    int width = (int) CVPixelBufferGetWidth(pixelBuffer);
+    int height = (int) CVPixelBufferGetHeight(pixelBuffer);
+    OSType source = CVPixelBufferGetPixelFormatType(pixelBuffer);
+    if (source == kCVPixelFormatType_32BGRA)
+        return nil;   // already BGRA: the caller uses the buffer directly
+    if (source != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+            source != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        return nil;
+    if (CVPixelBufferGetPlaneCount(pixelBuffer) < 2)
+        return nil;
+
+    const uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+    const uint8_t *chroma = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+    size_t lumaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+    size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+    if (luma == NULL || chroma == NULL)
+        return nil;
+
+    size_t dstStride = (size_t) width * 4;
+    NSMutableData *result = [NSMutableData dataWithLength:dstStride * (size_t) height];
+    if (result == nil)
+        return nil;
+
+    vImage_Buffer yBuf = {.data = (void *) luma, .height = (vImagePixelCount) height,
+                          .width = (vImagePixelCount) width, .rowBytes = lumaStride};
+    vImage_Buffer cBuf = {.data = (void *) chroma, .height = (vImagePixelCount) (height / 2),
+                          .width = (vImagePixelCount) (width / 2), .rowBytes = chromaStride};
+    vImage_Buffer dst = {.data = result.mutableBytes, .height = (vImagePixelCount) height,
+                         .width = (vImagePixelCount) width, .rowBytes = dstStride};
+    // BT.601, which is the matrix the device reports through
+    // V4L2_YCBCR_ENC_601, built for the range the camera delivered.
+    vImage_YpCbCrToARGB info;
+    const vImage_YpCbCrPixelRange videoRange = {16, 128, 235, 240, 235, 240, 255, 0};
+    const vImage_YpCbCrPixelRange fullRange = {0, 128, 255, 255, 255, 255, 255, 0};
+    vImageConvert_YpCbCrToARGB_GenerateConversion(kvImage_YpCbCrToARGBMatrix_ITU_R_601_4,
+            source == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? &fullRange : &videoRange,
+            &info, kvImage420Yp8_CbCr8, kvImageARGB8888, kvImageNoFlags);
+    const uint8_t permuteBGRA[4] = {3, 2, 1, 0};   // ARGB -> BGRA
+    vImage_Error err = vImageConvert_420Yp8_CbCr8ToARGB8888(&yBuf, &cBuf, &dst, &info,
+            permuteBGRA, 0xff, kvImageNoFlags);
+    return err == kvImageNoError ? result : nil;
 }
 
 // ---- the per-fd state -------------------------------------------------------
@@ -859,8 +910,14 @@ typedef struct {
         return;
     if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
         return;
-    const uint8_t *base = CVPixelBufferGetBaseAddress(pixelBuffer);
-    size_t srcStride = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    // What the converters below take: the buffer's own bytes when it is BGRA
+    // (the usual case), or a converted copy when the camera delivered its
+    // native 420v instead.
+    NSMutableData *normalised = video_frame_to_bgra(pixelBuffer);
+    const uint8_t *base = normalised != nil ? normalised.bytes
+                                            : CVPixelBufferGetBaseAddress(pixelBuffer);
+    size_t srcStride = normalised != nil ? normalised.length / (size_t) height
+                                         : CVPixelBufferGetBytesPerRow(pixelBuffer);
     if (base == NULL) {
         CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
         return;
@@ -985,8 +1042,6 @@ typedef struct {
 }
 
 @end
-
-// ---- the device -------------------------------------------------------------
 
 static int video_open(int major, int minor, struct fd *fd) {
     (void) major;

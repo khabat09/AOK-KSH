@@ -289,8 +289,14 @@ static const double kCameraMinimumFrameRate = 1.0;
         [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (status == AVAuthorizationStatusAuthorized)
         return 0;
-    if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted)
+    if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
+        // Worth a log line of its own: from the guest, this and the Settings
+        // switch both surface as EACCES on open, and only the log says which
+        // one to go and fix.
+        NSLog(@"CameraCapture: iOS camera permission is %s, refusing",
+              status == AVAuthorizationStatusDenied ? "denied" : "restricted");
         return _EACCES;
+    }
 
     // Undetermined. One prompt per process, and every opener that arrives
     // while it is up waits for the same answer -- and a guest signal that
@@ -338,8 +344,12 @@ static const double kCameraMinimumFrameRate = 1.0;
                   height:(int)height
                frameRate:(double)frameRate
                 listener:(id<CameraCaptureListener>)listener {
-    if (![CameraCapture guestAccessAllowed])
+    if (![CameraCapture guestAccessAllowed]) {
+        // The other half of the EACCES pair: this one needs the switch turned
+        // on, not an iOS permission granted (see ensureCameraPermission).
+        NSLog(@"CameraCapture: guest camera access is off (Settings > AOK-Workstation > Camera), refusing");
         return _EACCES;
+    }
     if (listener == nil)
         return _EINVAL;
 
@@ -464,10 +474,18 @@ static const double kCameraMinimumFrameRate = 1.0;
     AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
     output.alwaysDiscardsLateVideoFrames = YES;
     // BGRA is what every conversion needs and what the JPEG encoder takes
-    // directly; CameraDevice turns it into NV12, YUYV or MJPEG.
+    // directly; CameraDevice turns it into NV12, YUYV or MJPEG. It has to be
+    // checked, not assumed: a format that the output does not support is a
+    // runtime exception when the first frame would arrive, so ask before
+    // asking for it. A camera that cannot do BGRA falls back to what it natively
+    // produces, and CameraDevice converts from either.
+    BOOL bgra = [[output availableVideoCVPixelFormatTypes]
+        containsObject:@(kCVPixelFormatType_32BGRA)];
     output.videoSettings = @{
-        (id) kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+        (id) kCVPixelBufferPixelFormatTypeKey :
+            @(bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
     };
+    NSLog(@"CameraCapture: video output in %s", bgra ? "BGRA" : "420v");
     if (![session canAddOutput:output]) {
         NSLog(@"CameraCapture: session refused the video output");
         [session commitConfiguration];
@@ -546,8 +564,10 @@ static const double kCameraMinimumFrameRate = 1.0;
 }
 
 - (int)resume {
-    if (![CameraCapture guestAccessAllowed])
+    if (![CameraCapture guestAccessAllowed]) {
+        NSLog(@"CameraCapture: guest camera access is off, refusing to resume");
         return _EACCES;
+    }
 
     lock(&_lock, 0);
     BOOL held = _hasListener;
