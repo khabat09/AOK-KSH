@@ -1254,6 +1254,14 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (size < V4L2_FORMAT_MIN_SIZE)
                 return _EINVAL;
             uint8_t *p = arg;
+            // A guest's struct is the full ABI one (a 208-byte union), and
+            // fd_ioctl copies the guest's bytes in first: every field past
+            // the 48 this device writes would otherwise be the guest's own
+            // garbage, read back by the next G_FMT as if the driver had put it
+            // there.
+            if (size > V4L2_FORMAT_PIX_OFFSET + 48)
+                memset(p + V4L2_FORMAT_PIX_OFFSET + 48, 0,
+                       size - V4L2_FORMAT_PIX_OFFSET - 48);
             video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
             video_write_pix_format(arg, size, file);
             return 0;
