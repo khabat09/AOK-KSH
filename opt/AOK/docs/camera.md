@@ -78,10 +78,16 @@ pages backed by a host temporary file, so a frame the camera writes is in the
 guest's mapping as soon as `DQBUF` returns it, without a second copy.
 
 ```sh
-apk add v4l2-utils        # or: apt install v4l-utils
+apk add v4l-utils        # or: apt install v4l-utils
 v4l2-ctl --device=/dev/video0 --list-formats-ext
 v4l2-ctl --device=/dev/video0 --set-fmt-video=width=1280,height=720,pixelformat=MJPG --stream-mmap --stream-count=10
 ```
+
+`v4l2-ctl` finds a node through its sysfs identity, not by opening it: it reads
+`/sys/dev/char/240:10/uevent`, takes `DEVNAME=video0` from it, and refuses
+anything that is not named `videoN` before issuing a single ioctl. That identity
+is published (see `/sys/class/video4linux`), so `v4l2-ctl` works; `ffmpeg` asks
+`QUERYCAP` directly and never looks.
 
 ## Errors a program will actually see
 
