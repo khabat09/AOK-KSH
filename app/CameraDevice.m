@@ -245,11 +245,18 @@ static void video_buffer_to_guest(void *arg, size_t size, BOOL is32,
     }
 }
 
-// struct v4l2_format: type at 0, struct v4l2_pix_format at 4. True for every
-// ABI this device serves; only the union's tail differs, and nothing here
-// writes past xfer_func.
-#define V4L2_FORMAT_PIX_OFFSET 4
-#define V4L2_FORMAT_MIN_SIZE 52
+// struct v4l2_format: type at 0, then the union. The union is aligned to the
+// widest member, and v4l2_window carries pointers, so on a 64-bit guest it
+// starts at 8 and pix.width is at 8 -- not 4. i386 gets 4. Getting this wrong
+// shifts every field by one slot, and the symptom is not an error: the guest
+// reads our sizeimage as its height, and ffmpeg asks for a 640x<fourcc> frame
+// ("Cannot find a proper format") while v4l2-ctl, which rewrites the structs
+// through libv4l, keeps working and hides it.
+#define V4L2_FORMAT_PIX_OFFSET_WIDE 8
+#define V4L2_FORMAT_PIX_OFFSET_I386 4
+// The bytes of struct v4l2_pix_format this device fills, from the union's start:
+// 12 __u32 fields, the last being the quantization/xfer_func pair.
+#define V4L2_PIX_FORMAT_SIZE 48
 
 // ---- pixel conversion -------------------------------------------------------
 //
@@ -1176,27 +1183,34 @@ static BOOL video_guest_is_32_bit(void) {
     return current != NULL && guest_abi_desc(current->abi).pointer_size == 4;
 }
 
-static void video_write_pix_format(void *arg, size_t size,
+// Where struct v4l2_format's union starts for the calling guest: 8 on a
+// 64-bit ABI (the union holds pointers), 4 on i386.
+static size_t video_pix_offset(void) {
+    return video_guest_is_32_bit() ? V4L2_FORMAT_PIX_OFFSET_I386
+                                   : V4L2_FORMAT_PIX_OFFSET_WIDE;
+}
+
+static void video_write_pix_format(void *arg, size_t size, size_t pixOffset,
                                    const CameraDeviceFile *file) {
-    if (size < V4L2_FORMAT_MIN_SIZE)
+    if (size < pixOffset + V4L2_PIX_FORMAT_SIZE)
         return;
     uint8_t *p = arg;
     uint32_t pixelFormat = file.pixelFormat;
     uint32_t bytesPerLine = (pixelFormat == V4L2_PIX_FMT_YUYV)
         ? (uint32_t) file.width * 2
         : (pixelFormat == V4L2_PIX_FMT_NV12 ? (uint32_t) file.width : 0);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 0, (uint32_t) file.width);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 4, (uint32_t) file.height);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 8, pixelFormat);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 12, V4L2_FIELD_NONE);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 16, bytesPerLine);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 20, (uint32_t) [file sizeImage]);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 24, V4L2_COLORSPACE_SRGB);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 28, 0);   // priv
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 32, 0);   // flags
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 36, V4L2_YCBCR_ENC_601);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 40, V4L2_QUANTIZATION_FULL_RANGE);
-    video_wr32(p + V4L2_FORMAT_PIX_OFFSET + 44, V4L2_XFER_FUNC_SRGB);
+    video_wr32(p + pixOffset + 0, (uint32_t) file.width);
+    video_wr32(p + pixOffset + 4, (uint32_t) file.height);
+    video_wr32(p + pixOffset + 8, pixelFormat);
+    video_wr32(p + pixOffset + 12, V4L2_FIELD_NONE);
+    video_wr32(p + pixOffset + 16, bytesPerLine);
+    video_wr32(p + pixOffset + 20, (uint32_t) [file sizeImage]);
+    video_wr32(p + pixOffset + 24, V4L2_COLORSPACE_SRGB);
+    video_wr32(p + pixOffset + 28, 0);   // priv
+    video_wr32(p + pixOffset + 32, 0);   // flags
+    video_wr32(p + pixOffset + 36, V4L2_YCBCR_ENC_601);
+    video_wr32(p + pixOffset + 40, V4L2_QUANTIZATION_FULL_RANGE);
+    video_wr32(p + pixOffset + 44, V4L2_XFER_FUNC_SRGB);
 }
 
 static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFile *file) {
@@ -1251,7 +1265,8 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
         }
 
         case V4L2_NR_G_FMT: {
-            if (size < V4L2_FORMAT_MIN_SIZE)
+            size_t pixOffset = video_pix_offset();
+            if (size < pixOffset + V4L2_PIX_FORMAT_SIZE)
                 return _EINVAL;
             uint8_t *p = arg;
             // A guest's struct is the full ABI one (a 208-byte union), and
@@ -1259,23 +1274,24 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             // the 48 this device writes would otherwise be the guest's own
             // garbage, read back by the next G_FMT as if the driver had put it
             // there.
-            if (size > V4L2_FORMAT_PIX_OFFSET + 48)
-                memset(p + V4L2_FORMAT_PIX_OFFSET + 48, 0,
-                       size - V4L2_FORMAT_PIX_OFFSET - 48);
+            if (size > pixOffset + V4L2_PIX_FORMAT_SIZE)
+                memset(p + pixOffset + V4L2_PIX_FORMAT_SIZE, 0,
+                       size - pixOffset - V4L2_PIX_FORMAT_SIZE);
             video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
-            video_write_pix_format(arg, size, file);
+            video_write_pix_format(arg, size, pixOffset, file);
             return 0;
         }
 
         case V4L2_NR_S_FMT:
         case V4L2_NR_TRY_FMT: {
-            if (size < V4L2_FORMAT_MIN_SIZE)
+            size_t pixOffset = video_pix_offset();
+            if (size < pixOffset + V4L2_PIX_FORMAT_SIZE)
                 return _EINVAL;
             uint8_t *p = arg;
             uint32_t type = video_rd32(p + 0);
-            uint32_t pixelFormat = video_rd32(p + V4L2_FORMAT_PIX_OFFSET + 8);
-            int width = (int) video_rd32(p + V4L2_FORMAT_PIX_OFFSET + 0);
-            int height = (int) video_rd32(p + V4L2_FORMAT_PIX_OFFSET + 4);
+            uint32_t pixelFormat = video_rd32(p + pixOffset + 8);
+            int width = (int) video_rd32(p + pixOffset + 0);
+            int height = (int) video_rd32(p + pixOffset + 4);
             if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
                 return _EINVAL;
             if (pixelFormat != V4L2_PIX_FMT_NV12 && pixelFormat != V4L2_PIX_FMT_YUYV &&
@@ -1297,7 +1313,7 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
                 trial.height = actualHeight;
                 trial.pixelFormat = pixelFormat;
                 video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
-                video_write_pix_format(arg, size, trial);
+                video_write_pix_format(arg, size, pixOffset, trial);
                 return 0;
             }
 
@@ -1313,7 +1329,7 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
                 return err;
             }
             video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
-            video_write_pix_format(arg, size, file);
+            video_write_pix_format(arg, size, pixOffset, file);
             return 0;
         }
 
