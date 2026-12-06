@@ -70,6 +70,54 @@ channels, and deliberately does not offer `mmap`: the status and control pages
 are served through `SNDRV_PCM_IOCTL_SYNC_PTR`, which alsa-lib falls back to when
 `mmap` fails.
 
+## 32.2a Camera
+
+The camera is where the device-node rule meets a standard the guest already
+has. Linux did solve this one: V4L2 is the kernel's own interface for capturing
+from a camera, and every program that wants a camera — `v4l2-ctl`, `ffmpeg -f
+v4l2`, `fswebcam`, `mjpg-streamer` — speaks it and nothing else.
+
+So the integration is not a new AOK convenience; it is `/dev/video0` (back) and
+`/dev/video1` (front), backed by an `AVCaptureSession`, with the same split as
+audio: `CameraCapture` owns the permission, the session, the format and the
+frame queue; `CameraDevice` is the V4L2 surface over it, the way `MicDevice` is
+the `/dev/mic` surface over `AudioCapture`.
+
+Three choices carry the weight:
+
+- **The struct is the guest's.** A V4L2 ioctl's argument is laid out in guest
+  memory at the guest's `_IOC_SIZE`, and `struct v4l2_buffer` is 68 bytes on
+  i386 and 88 on a 64-bit guest. The device copies by offset and picks the
+  layout from `current->abi`, so a 32-bit program and an arm64 one both work.
+- **Buffers are host pages.** `REQBUFS` (MMAP only) creates an unlinked host
+  temp file, one page-aligned slot per buffer, and `mmap` maps it — the trick
+  tmpfs, memfd and virtgpu already use. A frame the camera writes is in the
+  guest's mapping when `DQBUF` returns it, with no second copy, and `MAP_SHARED`
+  means what it says.
+- **`read()` is one JPEG per call, or none.** A camera is live, so falling
+  behind gives the newest frame rather than a queue, and a buffer too small for
+  the frame waiting gets `E2BIG`, not half a JPEG. Half a JPEG is the failure
+  mode that looks like a corrupt picture and is really a framing bug.
+
+The permission is the interesting part, and it is deliberately stricter than
+the microphone's. The iPhone prompt appears once, when the first program opens a
+node; on top of it sits the app's own **Guest Camera Access** switch, default
+**off**, because a user who let *one* program see through the lens has not
+agreed that every program in the guest may. Turning it off ends any capture
+running at that moment. iOS also stops camera capture for a backgrounded app, so
+the device turns that into an honest `EIO` (and `POLLERR` for a waiter) rather
+than a read that hangs until a frame that is never coming.
+
+Two limitations are real and are documented rather than hidden: there is no raw
+sensor behind `AVCaptureSession` (controls answer `EINVAL`), and frames arrive
+in sensor orientation — landscape, unmirrored — because V4L2 has no rotation
+control and inventing a non-standard one would break every program that checks
+before using it.
+
+The nodes are created only where the hardware exists — the Simulator gets
+none — which keeps the rule from Section 32.1: a guest that probes `/dev` sees
+what is really there.
+
 ## 32.3 Shortcuts, and four traps
 
 Apple Shortcuts is the phone's own automation system, and the integration makes
