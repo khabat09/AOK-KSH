@@ -488,7 +488,9 @@ typedef struct {
         cond_init(&_frameReady);
         cond_init(&_readReady);
         _hostFD = -1;
-        _pixelFormat = V4L2_PIX_FMT_MJPEG;
+        // NV12 is the node's default, and the camera's own format: S_FMT
+        // answers from this until the guest asks for something else.
+        _pixelFormat = V4L2_PIX_FMT_NV12;
         _width = VIDEO_DEFAULT_WIDTH;
         _height = VIDEO_DEFAULT_HEIGHT;
         _frameRate = VIDEO_DEFAULT_FPS;
@@ -1295,8 +1297,13 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             int err = [file configureWidth:width height:height
                                pixelFormat:pixelFormat
                                   outWidth:&actualWidth outHeight:&actualHeight];
-            if (err < 0)
+            if (err < 0) {
+                // ffmpeg sees only "Cannot find a proper format" when an
+                // S_FMT it tried is refused, so say which one and why here.
+                NSLog(@"CameraDevice: S_FMT fmt=0x%08x %dx%d refused: %d",
+                      pixelFormat, width, height, -err);
                 return err;
+            }
             video_wr32(p + 0, V4L2_BUF_TYPE_VIDEO_CAPTURE);
             video_write_pix_format(arg, size, file);
             return 0;
