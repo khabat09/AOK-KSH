@@ -56,6 +56,28 @@
 		</dict>
 		<dict>
 			<key>FooterText</key>
+			<string>Lets programs in the guest use the cameras through /dev/video0 (back) and /dev/video1 (front).
+
+Off unless you turn it on. iOS asks for camera permission the first time a program opens a node, and this switch is a second gate on top of that: with it off, opening either node fails with EACCES. Turning it off while a program is capturing stops the capture.
+
+One program can use a camera at a time; a second open of the same node fails with EBUSY.</string>
+			<key>Title</key>
+			<string>Camera</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>ISHGuestCameraAllowed</string>
+			<key>Title</key>
+			<string>Guest Camera Access</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
 			<string>Lets AOK-Workstation move cold guest memory out to storage, so a large mostly-idle heap or a background process tree stops counting against the memory iOS allows the app. It will not make a working set that is genuinely too big run well.
 
 Off unless you turn it on: swapping writes to the device's flash, and the swap area takes up that much space in the app's container while it exists. Both settings take effect the next time AOK-Workstation starts, and swap stays off until you have chosen a size as well as switched it on.
