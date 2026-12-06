@@ -81,5 +81,10 @@
 #define DEV_SND_PCM_PLAYBACK_MINOR 7
 // /dev/snd/pcmC0D0c
 #define DEV_SND_PCM_CAPTURE_MINOR 8
+// /dev/video0: the back camera, as a V4L2 capture node (app/CameraDevice.m).
+// 0444 like /dev/mic: capture is the device's one operation. /dev/video1 is
+// the front camera on the next minor.
+#define DEV_VIDEO_MINOR 10
+#define DEV_VIDEO_FRONT_MINOR 11
 
 #endif
