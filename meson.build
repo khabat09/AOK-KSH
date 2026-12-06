@@ -245,7 +245,9 @@ elif guest_archs.contains('ppc64')
             + ': the ppc64 engine is aarch64-host-only, ppc64 binaries will not run')
 endif
 
-includes = [include_directories('.')]
+# tooling, and CameraDevice.h when -Dcamera is set: the camera's V4L2 node is
+# an app source, but fs/camera.c is the core's and has to see its header.
+includes = [include_directories('.'), include_directories('app')]
 
 threads = dependency('threads')
 librt = cc.find_library('rt', required: false)
@@ -762,6 +764,7 @@ src = [
     'fs/tmp.c',
     'fs/fuse.c',
     'fs/virtgpu.c',
+    'fs/camera.c',
 
     'fs/poll.c',
     'kernel/poll.c',
@@ -1983,8 +1986,7 @@ if not gpu_opt.disabled() and host_machine.system() == 'darwin'
     endif
 endif
 if have_gpu
-    moltenvk = subproject('MoltenVK')
-    # virglrenderer's Venus renderer links vkGetInstanceProcAddr directly
+    moltenvk = subproject('MoltenVK')    # virglrenderer's Venus renderer links vkGetInstanceProcAddr directly
     # (vulkan-dload=false): MoltenVK is its Vulkan. Headers only -- MoltenVK
     # itself is merged into libish below, and a second copy on the link line
     # duplicates its Objective-C classes once -ObjC loads them.
@@ -2011,6 +2013,15 @@ if have_gpu
                       dependency('appleframeworks', modules: ['CoreFoundation']),
                       declare_dependency(link_args: ['-ObjC'])]
     endif
+endif
+
+# The camera (app/CameraDevice.m, app/CameraCapture.m): the app sets -Dcamera
+# (AOK_CAMERA in app/iSH.xcconfig), because the nodes are the app's and the
+# emulator core only needs to know that they exist -- fs/proc/root.c publishes
+# their sysfs identity, and v4l2-ctl refuses a node whose /sys/dev/char entry
+# it cannot find before it ever issues a query ioctl. See meson_options.txt.
+if get_option('camera')
+    ish_c_args += '-DISH_CAMERA'
 endif
 
 # motepad is a native PROGRAM, so its libc calls have to reach the guest --

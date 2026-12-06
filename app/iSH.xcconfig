@@ -40,6 +40,19 @@ AOK_NATIVE_HELIX = YES
 // on every reconfigure is what actually decides it. Set to YES to build it.
 AOK_NATIVE_BASH = NO
 
+// The camera as V4L2 capture nodes, /dev/video0 (back) and /dev/video1
+// (front). app/CameraDevice.m is the nodes themselves; this flag tells the
+// emulator core they exist, which is what gives them their sysfs identity
+// (/sys/dev/char/240:10/uevent and 240:11/uevent). That file is not cosmetic:
+// v4l2-ctl reads it and reports "Unable to detect what device /dev/video0 is"
+// WITHOUT issuing a single ioctl if DEVNAME there does not read "video0"
+// (utils/common/media-info.cpp, mi_media_detect_type). ffmpeg reads QUERYCAP
+// directly and does not need it.
+//
+// Set explicitly and passed on every reconfigure, like AOK_NATIVE_BASH above,
+// because meson caches an option per build directory.
+AOK_CAMERA = YES
+
 // Cargo features for the Rust native program (/AOK/native/rust-probe).
 // Empty for a normal build -- the probe's tokio test pulls in a dependency
 // tree that has no business in a shipping app. Set it to "tokio-probe" to

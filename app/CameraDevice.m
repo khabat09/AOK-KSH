@@ -47,6 +47,15 @@
 #include "kernel/task.h"
 #include "util/sync.h"
 
+bool camera_nodes_available(bool front) {
+    return [CameraCapture hardwareAvailableForPosition:(front ? CameraCapturePositionFront
+                                                              : CameraCapturePositionBack)];
+}
+
+static bool video_node_exists(CameraCapturePosition position) {
+    return [CameraCapture hardwareAvailableForPosition:position];
+}
+
 // ---- the V4L2 uAPI (linux/videodev2.h) --------------------------------------
 //
 // Numbers, not headers: the host has no videodev2.h (and on a Mac, no Linux
@@ -453,7 +462,7 @@ typedef struct {
 }
 
 - (int)attach {
-    if (![CameraCapture hardwareAvailableForPosition:self.position])
+    if (!video_node_exists(self.position))
         return _ENODEV;
     int err = [CameraCapture.sharedCapture startWithPosition:self.position
                                                      width:self.width
@@ -988,7 +997,7 @@ static int video_open(int major, int minor, struct fd *fd) {
         position = CameraCapturePositionFront;
     else
         return _ENODEV;
-    if (![CameraCapture hardwareAvailableForPosition:position])
+    if (!video_node_exists(position))
         return _ENODEV;
 
     CameraDeviceFile *file = [CameraDeviceFile new];

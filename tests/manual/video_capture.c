@@ -157,6 +157,29 @@ static int is_jpeg(const uint8_t *p, size_t n) {
     return n >= 4 && p[0] == 0xff && p[1] == 0xd8 && p[n - 2] == 0xff && p[n - 1] == 0xd9;
 }
 
+// The sysfs identity v4l2-ctl needs BEFORE it will touch the node:
+// mi_media_detect_type (utils/common/media-info.cpp) opens
+// /sys/dev/char/<maj>:<min>/uevent, reads DEVNAME, and exits with "Unable to
+// detect what device /dev/video0 is" unless it reads "video" then a digit. It
+// issues no ioctl at all, so a node can be perfectly conformant and still be
+// invisible to every v4l2-ctl command -- which is exactly what happened once.
+static void check_sysfs(int minor, const char *name) {
+    char path[64], buf[256] = "";
+    snprintf(path, sizeof(path), "/sys/dev/char/%d:%d/uevent", 240, minor);
+    FILE *f = fopen(path, "r");
+    size_t n = f != NULL ? fread(buf, 1, sizeof(buf) - 1, f) : 0;
+    if (f != NULL)
+        fclose(f);
+    buf[n] = '\0';
+    char want[64];
+    snprintf(want, sizeof(want), "DEVNAME=%s\n", name);
+    ck("the node's /sys/dev/char uevent names it", strstr(buf, want) != NULL, 1);
+
+    struct stat st;
+    snprintf(path, sizeof(path), "/sys/class/video4linux/%s", name);
+    ck("  and /sys/class/video4linux lists it", stat(path, &st) == 0, 1);
+}
+
 static int fmt_pix(int fd, unsigned long req, uint32_t *format, uint32_t *w,
                    uint32_t *h, uint32_t *sizeimage, uint32_t *stride) {
     struct v4l2_format_ f;
@@ -469,6 +492,7 @@ int main(int argc, char **argv) {
     }
     ck("the node is a character device", S_ISCHR(st.st_mode), 1);
     ck("  read-only, 0444", (st.st_mode & 07777) == 0444, 1);
+    check_sysfs(10, "video0");
 
     int fd = open(BACK_NODE, O_RDONLY | O_CLOEXEC);
     if (fd < 0 && errno == EACCES) {
@@ -508,6 +532,7 @@ int main(int argc, char **argv) {
         close(fd);
 
     if (stat(FRONT_NODE, &st) == 0) {
+        check_sysfs(11, "video1");
         // The front camera is its own node and its own session.
         int front = open(FRONT_NODE, O_RDONLY | O_CLOEXEC);
         ck("the front camera opens once the back one is closed", front >= 0, 1);

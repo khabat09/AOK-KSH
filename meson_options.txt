@@ -1,6 +1,15 @@
 option('log', type: 'string', value: '')
 option('gpu', type: 'feature', value: 'auto',
        description: '/dev/dri/renderD128 with virglrenderer Venus from deps/virglrenderer (#484)')
+# The camera nodes /dev/video0 and /dev/video1 (app/CameraDevice.m over
+# app/CameraCapture.m). The device exists only in the app: the CLI build has no
+# AVFoundation, so its guest gets no nodes, and their sysfs identity
+# (/sys/dev/char/<maj>:<min>/uevent, which v4l2-ctl reads before it will touch
+# a node) follows this flag the way the GPU's follows ISH_VIRTGPU. That is why
+# it is a build option and not a runtime probe: without it there is nothing to
+# probe with.
+option('camera', type: 'boolean', value: false,
+       description: '/dev/video0 and /dev/video1 V4L2 capture nodes (the iOS app sets it)')
 option('cargo_home', type: 'string', value: '~/.cargo',
        description: 'Where rustup installed cargo, when it is not on PATH')
 option('native_rust_target', type: 'string', value: '',

@@ -222,6 +222,17 @@ EOF
     else
         meson_extra_opts="$meson_extra_opts -Dnative_bash=disabled"
     fi
+    # AOK_CAMERA comes from app/iSH.xcconfig, and is YES for the app: the camera
+    # nodes are built from app/CameraDevice.m, which is the app's, and the
+    # emulator core needs to be told so -- ISH_CAMERA is what gives
+    # /sys/dev/char/<240:10|11>/uevent, and without it v4l2-ctl refuses the node
+    # before issuing a single ioctl (fs/proc/root.c). Passed explicitly for the
+    # same caching reason as the two above.
+    if [[ "${AOK_CAMERA:-}" == YES ]]; then
+        meson_extra_opts="$meson_extra_opts -Dcamera=true"
+    else
+        meson_extra_opts="$meson_extra_opts -Dcamera=false"
+    fi
 
     if [[ ! -f "$crossfile" ]] || ! cmp -s "$crossfile_tmp" "$crossfile"; then
         mv "$crossfile_tmp" "$crossfile"
@@ -268,13 +279,16 @@ EOF
         want_helix=$([[ "${AOK_NATIVE_HELIX:-}" == YES ]] && echo '"enabled"' || echo '"disabled"')
         current_bash=$(meson_option_json "$config" native_bash 2>/dev/null || echo MISSING)
         want_bash=$([[ "${AOK_NATIVE_BASH:-}" == YES ]] && echo '"enabled"' || echo '"disabled"')
+        current_camera=$(meson_option_json "$config" camera 2>/dev/null || echo MISSING)
+        want_camera=$([[ "${AOK_CAMERA:-}" == YES ]] && echo 'true' || echo 'false')
         }
         read_rust_opts
         if [[ "$current_cargo_home" == MISSING ]] || \
            [[ "$current_rust_target" == MISSING ]] || \
            [[ "$current_rust_features" == MISSING ]] || \
            [[ "$current_helix" == MISSING ]] || \
-           [[ "$current_bash" == MISSING ]]; then
+           [[ "$current_bash" == MISSING ]] || \
+           [[ "$current_camera" == MISSING ]]; then
             (set -x; meson setup --reconfigure "$meson_dir" "$SRCROOT" --cross-file "$crossfile") || exit $?
             config=$(meson introspect --buildoptions "$meson_dir")
             read_rust_opts
@@ -283,7 +297,8 @@ EOF
            [[ "$current_rust_target" != "\"$rust_triple\"" ]] || \
            [[ "$current_rust_features" != "\"${AOK_RUST_FEATURES:-}\"" ]] || \
            [[ "$current_helix" != "$want_helix" ]] || \
-           [[ "$current_bash" != "$want_bash" ]]; then
+           [[ "$current_bash" != "$want_bash" ]] || \
+           [[ "$current_camera" != "$want_camera" ]]; then
             meson_needs_setup=1
         fi
     fi
