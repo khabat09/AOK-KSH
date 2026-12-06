@@ -1446,8 +1446,13 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (size < 52)
                 return _EINVAL;
             uint8_t *p = arg;
+            // The second index ends the enumeration; without it v4l2-ctl asks
+            // forever.
             if (video_rd32(p + 0) != 0)
                 return _EINVAL;
+            // The requested size is ignored deliberately: this device has one
+            // frame rate per format rather than a discrete list per size, so
+            // every size reports the active format's rate.
             double max = CameraCapture.sharedCapture.maxFrameRate;
             if (max <= 0)
                 max = VIDEO_DEFAULT_FPS;
