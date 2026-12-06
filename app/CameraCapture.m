@@ -165,6 +165,12 @@ static const double kCameraMinimumFrameRate = 1.0;
 #pragma mark - The hardware
 
 + (AVCaptureDevice *)deviceForPosition:(CameraCapturePosition)position {
+#if TARGET_OS_SIMULATOR
+    // The Simulator has no AVCaptureDevice. A discovery session there asserts
+    // ("no capture devices were found"), and it is asked this question at boot,
+    // for every boot, camera or not.
+    return nil;
+#else
     AVCaptureDeviceDiscoverySession *discovery =
         [AVCaptureDeviceDiscoverySession
             discoverySessionWithDeviceTypes:@[
@@ -183,6 +189,7 @@ static const double kCameraMinimumFrameRate = 1.0;
             return device;
     }
     return discovery.devices.firstObject;
+#endif
 }
 
 + (BOOL)hardwareAvailableForPosition:(CameraCapturePosition)position {
