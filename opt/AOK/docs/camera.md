@@ -89,6 +89,25 @@ anything that is not named `videoN` before issuing a single ioctl. That identity
 is published (see `/sys/class/video4linux`), so `v4l2-ctl` works; `ffmpeg` asks
 `QUERYCAP` directly and never looks.
 
+### `v4l2-ctl --all` segfaults: use the individual flags
+
+`v4l2-ctl --all` crashes with `SIGSEGV` on both nodes, at the same instruction
+every time. Each query it makes answers correctly when asked on its own —
+`--info`, `--get-fmt-video`, `--list-formats`, `--list-formats-ext`,
+`--list-ctrls`, `--list-inputs`, `--get-parm`, `--list-framesizes`,
+`--get-standard`, `--get-cropcap` — and runs that list the same flags
+explicitly, without `--all`, complete cleanly. Only the aggregate flag dies, in
+a null dereference inside the guest's libc.
+
+Nothing captures through `--all`: it is a human-facing "describe this device"
+dump, and a capture path is `S_FMT` → `REQBUFS` → `mmap` → `STREAMON` →
+`DQBUF`, which never calls it. `ffmpeg`, OpenCV and any ordinary V4L2 client
+are unaffected. Until the cause is found, ask for the parts:
+
+```sh
+v4l2-ctl -d /dev/video0 --info --get-fmt-video --list-formats-ext --list-ctrls
+```
+
 ## Errors a program will actually see
 
 | error | meaning |
