@@ -2449,7 +2449,11 @@ static void *task_thread(void *task) {
 // caught in the act rather than inferred. Addresses are raw and the report
 // prints the main image's slide, so `atos -o build/ish -l <load address>`
 // symbolises them.
-#if defined(__APPLE__)
+// A host with neither (an Intel Mac) gets no canary: the watchpoints are
+// ARM_DEBUG_STATE64, and there is nothing to arm them on. It must still get
+// the no-op entry points, which the #else at the end of this section provides
+// -- so this condition matches the arm64 test, not __APPLE__ alone.
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
 
 #define CANARY_SLOTS 256
 
@@ -3256,6 +3260,12 @@ static void canary_watch_refresh_records(void) {}
 static int canary_watch_covers(uintptr_t UNUSED(addr)) { return -1; }
 static void canary_watch_claim(uintptr_t UNUSED(self)) {}
 static void canary_watch_release(uintptr_t UNUSED(self)) {}
+// The watcher loop below is shared by both branches, so its census call needs
+// an answer here too. Without this the x86_64 build does not compile at all:
+// canary_census_dump is defined only in the arm64 branch, and its call is
+// reached on every host. There is no census to print without the watchpoint
+// machinery, and the caller already tests the mode before calling.
+static void canary_census_dump(void) {}
 #endif
 
 static void *canary_watcher(void *arg) {
@@ -3417,11 +3427,14 @@ void task_pthread_canary_unregister(void) {
 }
 
 #else
-// Not Darwin: there is no struct _pthread to watch and no ARM_DEBUG_STATE64 to
-// watch it with, so every entry point is a no-op. All of these are called
-// unconditionally from task_run_current, do_exit and sigusr1_handler, so they
-// have to exist here or the link fails -- which is exactly what the Linux CI
-// jobs are for.
+// Not Darwin, OR Darwin on a host that is not ARM64 (an Intel Mac): there is
+// no struct _pthread to watch and no ARM_DEBUG_STATE64 to watch it with, so
+// every entry point is a no-op. This branch used to be "not Darwin" alone,
+// which left the Intel Mac with NEITHER implementation: the outer __APPLE__
+// block took the real path, the arm64 inner block was skipped, and these stubs
+// were not compiled either, so the link failed on every task_pthread_canary_*
+// symbol. All of these are called unconditionally from task_run_current,
+// do_exit and sigusr1_handler, so they have to exist on every host.
 static void task_pthread_canary_register(void) {}
 void task_pthread_canary_unregister(void) {}
 void task_pthread_canary_check_self(const char *UNUSED(where)) {}

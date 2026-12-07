@@ -870,7 +870,7 @@
     # neg is 0 - operand: the operand is op1 and 0 is op2, the same pair the
     # unlocked NEG hands the sub gadget.
     .ifc \op,neg
-        setf_a src=%r14\s, dst=DOLLAR(0), ss=\ss
+        setf_a_zero src=%r14\s, ss=\ss
     .endif
     # Nothing between this and the adc/sbb may touch the host flags.
     .ifin(\op, adc,sbb)

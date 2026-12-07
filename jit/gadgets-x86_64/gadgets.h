@@ -158,6 +158,26 @@ crosspage_store_\id :
     mov\ss \dst, CPU_op2(%_cpu)
     orl $AF_OPS, CPU_flags_res(%_cpu)
 .endm
+# neg's flag pair is (operand, 0), and the 0 has to be written here rather than
+# passed in as "setf_a ..., dst=DOLLAR(0)": a "$$0" that reaches the body
+# through a macro ARGUMENT makes clang's integrated assembler emit a stray
+# absolute relocation against a symbol named "$0". The instruction it emits is
+# correct, but the relocation is not, and the x86_64 link dies on it with
+# "relocation in '_gadget_load32_addr' is not supported". In the body the same
+# "$$0" assembles to a plain immediate with no relocation at all.
+.macro setf_a_zero src, ss
+    mov\ss \src, CPU_op1(%_cpu)
+    .ifc \ss,b
+        movb $0, CPU_op2(%_cpu)
+    .endif
+    .ifc \ss,w
+        movw $0, CPU_op2(%_cpu)
+    .endif
+    .ifc \ss,l
+        movl $0, CPU_op2(%_cpu)
+    .endif
+    orl $AF_OPS, CPU_flags_res(%_cpu)
+.endm
 .macro clearf_a
     andl $~AF_FLAG, CPU_eflags(%_cpu)
     andl $~AF_OPS, CPU_flags_res(%_cpu)
