@@ -91,6 +91,14 @@ static bool video_node_exists(CameraCapturePosition position) {
 #define V4L2_QUANTIZATION_FULL_RANGE 2u
 #define V4L2_XFER_FUNC_SRGB 8u
 
+// A V4L2 private control: frames the camera produced that never reached a
+// buffer (wrong size, conversion failed, or no buffer queued). It is the only
+// way a reader can tell "the camera has not produced a frame yet" from "it is
+// producing frames this device keeps throwing away", which are the same thing
+// from a blocking read.
+#define V4L2_CID_CAMERA_DROPPED (0x00980900 | 0x40)
+#define V4L2_CTRL_TYPE_INTEGER 1u
+
 #define V4L2_PIX_FMT_NV12 0x3231564eu   /* 'NV12' */
 #define V4L2_PIX_FMT_YUYV 0x56595559u   /* 'YUYV' */
 #define V4L2_PIX_FMT_MJPEG 0x47504a4du  /* 'MJPG' */
@@ -334,7 +342,13 @@ static void video_bgra_to_yuyv(const uint8_t *src, size_t srcStride,
 static NSData *video_bgra_to_jpeg(const uint8_t *src, size_t srcStride,
                                   int width, int height) {
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, src, 0, NULL);
+    // The size is the bytes the provider may read, and it is NOT optional: with
+    // 0 here, CGImageCreate is told the image spans nothing while it is then
+    // asked for width x height pixels, and reading one frame at 30 fps pegged a
+    // core forever instead of failing. srcStride covers the rows the image
+    // actually uses.
+    CGDataProviderRef provider =
+        CGDataProviderCreateWithData(NULL, src, srcStride * (size_t) height, NULL);
     // CGImageCreate reads through the provider for the lifetime of the image,
     // which is this function: the caller's pixel buffer stays locked until we
     // return, and CVPixelBuffer's memory does not move while locked.
@@ -473,6 +487,7 @@ typedef struct {
 - (BOOL)holdsGuestFD:(struct fd *)fd;
 - (void)forgetGuestFD:(struct fd *)fd;
 - (uint32_t)buffersGranted;
+- (uint64_t)droppedFrames;
 - (int)startStreaming;
 - (int)stopStreaming;
 
@@ -565,6 +580,13 @@ typedef struct {
     return count;
 }
 
+- (uint64_t)droppedFrames {
+    lock(&_lock, 0);
+    uint64_t dropped = _dropped;
+    unlock(&_lock);
+    return dropped;
+}
+
 #pragma mark - Geometry
 
 - (size_t)sizeImage {
@@ -583,8 +605,18 @@ typedef struct {
 }
 
 - (size_t)bufferStride {
+    // A multiple of the HOST page, not the guest's: host_fd_mmap aligns a
+    // mapping's offset down to a host page and carries the slack as a
+    // correction, which is right for one mapping but wrong for two mappings
+    // of one file that share a host page -- both would own it, and that is the
+    // invariant emu/memory.h relies on. A 640x480 MJPEG frame is 614400 bytes,
+    // a whole number of 4 KiB pages and not of 16 KiB ones, so rounding to the
+    // guest page alone put buffer 1 half way into the host page buffer 0 ends
+    // on.
     size_t size = [self sizeImage];
-    size_t page = (size_t) PAGE_SIZE;
+    size_t page = real_page_size;
+    if (page < (size_t) PAGE_SIZE)
+        page = (size_t) PAGE_SIZE;
     return (size + page - 1) / page * page;
 }
 
@@ -826,13 +858,12 @@ typedef struct {
         unlock(&_lock);
         return _EINVAL;
     }
-    if (prot & P_WRITE) {
-        // A V4L2 capture buffer is filled by the driver, not by the guest: a
-        // writable mapping would let a program scribble over frames the
-        // camera is writing.
-        unlock(&_lock);
-        return _EACCES;
-    }
+    // PROT_WRITE is honoured. A V4L2 client maps capture buffers
+    // PROT_READ|PROT_WRITE by default -- ffmpeg does it unconditionally -- so
+    // refusing it shuts out every ordinary caller. The pages are a host temp
+    // file the device writes into, and a guest that scribbles on its own
+    // mapped frame scribbles on its own frame: the next DQBUF replaces what it
+    // wrote, exactly as on a real driver.
     int hostFD = _hostFD;
     unlock(&_lock);
     // The host file outlives this call: the guest's mapping holds a reference
@@ -943,8 +974,14 @@ typedef struct {
     unlock(&_lock);
 
     // A frame in flight while S_FMT reconfigures is not the size the guest
-    // asked for; dropping it is what a driver does with a stale buffer.
+    // asked for; dropping it is what a driver does with a stale buffer. It is
+    // counted: a stream that never yields is either a camera producing nothing
+    // or one producing sizes this device refuses, and from the guest those
+    // are identical.
     if (error || width != expectedWidth || height != expectedHeight) {
+        lock(&_lock, 0);
+        _dropped++;
+        unlock(&_lock);
         CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
         return;
     }
@@ -1504,11 +1541,33 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             return 0;
         }
 
-        // No controls, no tuner, no analog standard, no dmabuf export, no
-        // events: the answers a capture-only device gives.
-        case V4L2_NR_G_CTRL:
+        // One read-only control, for diagnosis: the drop count.
+        case V4L2_NR_G_CTRL: {
+            if (size < 8)
+                return _EINVAL;
+            uint8_t *p = arg;
+            if (video_rd32(p + 0) != V4L2_CID_CAMERA_DROPPED)
+                return _EINVAL;
+            video_wr32(p + 0, V4L2_CID_CAMERA_DROPPED);
+            video_wr32(p + 4, (uint32_t) [file droppedFrames]);
+            return 0;
+        }
+        case V4L2_NR_QUERYCTRL: {
+            if (size < 44)
+                return _EINVAL;
+            uint8_t *p = arg;
+            if (video_rd32(p + 0) != V4L2_CID_CAMERA_DROPPED)
+                return _EINVAL;
+            memset(p, 0, 44);
+            snprintf((char *) p + 4, 32, "Frames Dropped");   // name[32]
+            video_wr32(p + 36, V4L2_CTRL_TYPE_INTEGER);
+            video_wr32(p + 40, 0x0004);   // V4L2_CTRL_FLAG_READ_ONLY
+            return 0;
+        }
+
+        // No tuner, no analog standard, no dmabuf export, no events: the
+        // answers a capture-only device gives.
         case V4L2_NR_S_CTRL:
-        case V4L2_NR_QUERYCTRL:
         case V4L2_NR_G_STD:
         case V4L2_NR_S_STD:
         case V4L2_NR_ENUMSTD:

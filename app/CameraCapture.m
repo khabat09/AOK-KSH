@@ -651,7 +651,6 @@ static const double kCameraMinimumFrameRate = 1.0;
 
     lock(&_lock, 0);
     BOOL held = _hasListener;
-    BOOL running = _running;
     unlock(&_lock);
     if (!held)
         return _EINVAL;
@@ -661,28 +660,21 @@ static const double kCameraMinimumFrameRate = 1.0;
     _requestedHeight = height;
     unlock(&_lock);
 
-    if (!running) {
-        // Nothing is streaming: the size is applied when the session next
-        // starts, and the answer is what that start will use.
-        int actualWidth = width, actualHeight = height;
-        if (![self nearestSizeToWidth:width height:height
-                             outWidth:&actualWidth outHeight:&actualHeight])
-            return _EINVAL;
-        if (outWidth != NULL)
-            *outWidth = actualWidth;
-        if (outHeight != NULL)
-            *outHeight = actualHeight;
-        return 0;
-    }
-
+    // A caller reaches an open node before it streams, so this is the usual
+    // path for S_FMT, and it must really reconfigure. Reporting the requested
+    // size and leaving the session on its old one told the guest 640x480 while
+    // the camera kept delivering its native format, and every frame was then
+    // dropped for not matching what the device had promised.
     __block BOOL configured = NO;
     dispatch_sync(_sessionQueue, ^{
+        // Stop first either way: AVCaptureDevice refuses a format change on a
+        // running session, and a stopped one loses nothing but a frame or two
+        // of warm-up.
+        BOOL wasRunning = self->_session.isRunning;
         [self stopSessionLocked];
         configured = [self configureSession];
-        if (configured) {
-            if (!self->_session.isRunning)
-                [self->_session startRunning];
-        }
+        if (configured && wasRunning)
+            [self->_session startRunning];
     });
     if (!configured)
         return _EIO;
