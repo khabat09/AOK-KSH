@@ -432,7 +432,6 @@ typedef struct {
     cond_t _readReady;
 
     int _hostFD;
-    uint32_t requestedBuffers;
     size_t _sizeimage;
     size_t _stride;
     video_buffer_state *_buffers;
@@ -518,7 +517,7 @@ typedef struct {
     }
     free(_buffers);
     _buffers = NULL;
-    requestedBuffers = 0;
+    self.bufferCount = 0;
 }
 
 - (int)attach {
@@ -692,7 +691,7 @@ typedef struct {
     }
     _hostFD = hostFD;
     _buffers = buffers;
-    requestedBuffers = count;
+    self.bufferCount = count;
     _sizeimage = sizeimage;
     _stride = stride;
     _sequence = 0;
