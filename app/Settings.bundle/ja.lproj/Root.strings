@@ -26,3 +26,19 @@
 "Enable Compressed Memory" = "圧縮メモリを有効にする";
 "Compressed Memory Size" = "圧縮メモリのサイズ";
 "Off" = "オフ";
+"Rotate Camera Frames" = "カメラのフレームを回転";
+"Rotates every captured frame 90 degrees clockwise, so a phone held upright gives upright pictures.\n\nThe cameras produce frames the way the sensor is mounted: landscape. Hold the phone in portrait and a page of text comes out sideways, reading bottom-to-top, with what should be the bottom left of the scene at the bottom right of the frame. With this on, that page reads normally. Stills, video and read() are all affected.\n\nOff unless you turn it on, and off is what every other V4L2 device does: no rotation, leaving it to the program (ffmpeg -vf transpose=1). Turn it on if you want upright frames without changing your commands.\n\nWidth and height are not swapped. A 640x480 node still delivers 640x480, with the rotated picture scaled to fit inside it, so there are black bars at the sides. Programs that expect the sensor's landscape layout should leave this off." = "フレームを時計回りに90°回転";
+"Camera Resolution" = "カメラの解像度";
+"The size a program is given when it opens /dev/video0 or /dev/video1 without asking for one. Larger sizes are sharper and slower: every frame is converted and copied in the app, and 4K costs roughly 36 times what VGA does.\n\nA program that asks for its own size is not affected by this. ffmpeg picks 640x480 unless you pass -video_size, so pass it as well when you want the larger size for one command:\n\nffmpeg -f v4l2 -input_format mjpeg -video_size 1920x1080 -i /dev/video0 -frames:v 1 out.jpg\n\nThe list offers the sizes every iPhone camera can deliver. A camera that cannot do the one you pick answers with the nearest it has, which the program can read back from G_FMT." = "デフォルトの解像度";
+
+"Still Photos" = "Still Photos";
+"When a program asks for Motion-JPEG at the camera's largest size (4032 x 3024), serve it from the still pipeline: one processed photo per capture, about one per second, instead of a video frame. Every other size, and NV12 or YUYV at any size, is untouched, so ordinary video capture does not change.
+
+A still is noticeably cleaner than a video frame of the same size, because the camera combines several exposures and reduces noise before handing it over. ffmpeg -frames:v 1 works as before; with rotation on, ask for 4032 x 3024 and the node delivers a 3024 x 4032 upright still.
+
+iOS can also take 24 MP photos (5712 x 4284), but only through deferred delivery: the app receives a low-resolution proxy and the real image is rendered later by the Photos library. A program has to be handed its bytes now, so 4032 x 3024 is the largest this node can deliver." = "When a program asks for Motion-JPEG at the camera's largest size (4032 x 3024), serve it from the still pipeline: one processed photo per capture, about one per second, instead of a video frame. Every other size, and NV12 or YUYV at any size, is untouched, so ordinary video capture does not change.
+
+A still is noticeably cleaner than a video frame of the same size, because the camera combines several exposures and reduces noise before handing it over. ffmpeg -frames:v 1 works as before; with rotation on, ask for 4032 x 3024 and the node delivers a 3024 x 4032 upright still.
+
+iOS can also take 24 MP photos (5712 x 4284), but only through deferred delivery: the app receives a low-resolution proxy and the real image is rendered later by the Photos library. A program has to be handed its bytes now, so 4032 x 3024 is the largest this node can deliver.";
+"12 MP Still Photos (MJPEG)" = "12 MP Still Photos (MJPEG)";

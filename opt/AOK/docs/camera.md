@@ -108,6 +108,72 @@ are unaffected. Until the cause is found, ask for the parts:
 v4l2-ctl -d /dev/video0 --info --get-fmt-video --list-formats-ext --list-ctrls
 ```
 
+### Default resolution
+
+Settings → AOK-Workstation → Camera → **Default Resolution** picks the size a
+program is given when it opens a node **without** asking for one. It is
+640×480 (VGA) by default: the smallest size every camera offers, and the
+cheapest to convert.
+
+This is a default, not a limit — `S_FMT` overrules it for that node. ffmpeg
+picks 640×480 unless told otherwise, so ask for the size explicitly when you
+want it:
+
+```sh
+ffmpeg -f v4l2 -input_format mjpeg -video_size 1920x1080 \
+  -i /dev/video0 -frames:v 1 out.jpg
+```
+
+With **Rotate Frames** on, that request comes back as 1080×1920 and the JPEG is
+portrait: the size names the camera mode, and the frame is that mode turned
+upright (see [Orientation](#orientation)).
+
+The cameras here advertise up to 4032×3024 — the 12 MP native still size — and
+the picker offers it. 12 MP costs roughly 36× what VGA does per frame, because
+every frame is converted and copied in the app, so the larger sizes trade
+smoothness for sharpness; a 12 MP frame is a still, not a video frame rate.
+
+That 4032×3024 is the largest size the **video** pipeline has. iOS can also take
+**24 MP** photos (5712×4284), but not through a video format, and not in a form
+this device can hand over — see [12 MP still photos](#12-mp-still-photos).
+
+### 12 MP still photos
+
+Settings → AOK-Workstation → Camera → **12 MP Still Photos (MJPEG)**, **off by
+default**, serves a Motion-JPEG request for the largest size (4032×3024, or
+3024×4032 upright with rotation on) from the camera's **still-photo pipeline**
+instead of the video one. Same size, visibly cleaner picture: the camera
+combines several exposures and reduces noise before handing over one JPEG.
+
+It is one photo per capture, about one per second, because that is what a still
+is. NV12, YUYV and every smaller MJPEG size keep the video pipeline, so ordinary
+streaming is unchanged:
+
+```sh
+ffmpeg -y -f v4l2 -input_format mjpeg -video_size 4032x3024 \
+  -i /dev/video0 -frames:v 1 photo.jpg
+```
+
+Why not 24 MP? `AVCapturePhotoOutput.h` is explicit: the 5712×4284 setting
+*"is only serviced as 24MP when opted-in to autoDeferredPhotoDeliveryEnabled"*.
+Deferred delivery hands the app a low-resolution proxy at capture time; the
+real image is rendered later by the Photos library, after a library permission
+and at a time iOS chooses. A V4L2 read has to deliver bytes now, so 4032×3024 is
+the largest still this node can produce. That is not a limit this device
+imposes — it is where Apple's synchronous photo API ends.
+
+### The first frames are withheld while the camera settles
+
+Each `open()` starts a cold capture session, and a camera does not focus,
+expose or white balance instantly. No frame is delivered until those loops
+report themselves settled — with a 0.35 s floor and a 1.5 s ceiling. That is
+why a single-shot capture is not instant.
+
+It is deliberate: `read()` and `ffmpeg -frames:v 1` are given exactly one
+frame, and without this they were given the sensor's first, unfocused one,
+which is why pictures came out soft at every resolution. A streaming program
+sees the same delay once, at the start, and nothing after it.
+
 ## Errors a program will actually see
 
 | error | meaning |
@@ -134,7 +200,43 @@ Frames arrive in **sensor orientation**: landscape, and unmirrored even on the
 front camera. V4L2 has no rotation control and this device does not invent one,
 so a portrait video needs rotating after the fact — `ffmpeg -vf transpose=1`,
 or `immich`-style EXIF rotation — not a different ioctl. The left edge of a
-landscape frame is the top of the phone when it is held in portrait.
+landscape frame is the top of the phone when it is held in portrait. (Measured
+on an iPhone 16 Pro Max held upright: a page of text comes out rotated 90°, the
+text running bottom-to-top, and the scene's bottom-left corner appears at the
+frame's bottom-right — i.e. the frame is the scene turned 90° counter-clockwise.)
+
+That orientation is now **explicit** rather than inherited from CoreMedia. iOS
+17's default is 0 for the back camera but 180 for the **front** camera on the
+Spring-2024 iPads and later, so an unset connection delivers the front camera
+upside down on those models. The device sets the rotation angle to 0 (the
+pre-iOS-17 `videoOrientation = LandscapeRight` below 17) when it configures the
+session, before the session starts, which is the only time
+`AVCaptureVideoDataOutput` can change it.
+
+### The "Rotate Camera Frames" switch
+
+Settings → AOK-Workstation → Camera → **Rotate Frames 90° Clockwise**, **off by
+default**, turns every captured frame 90 degrees clockwise. Turn it on and a
+phone held upright gives upright pictures; leave it off and the device behaves
+like every other V4L2 device, leaving orientation to the reader.
+
+The rotation happens in the device, before the format conversion, so `NV12`,
+`YUYV`, `MJPEG`, `read()` and `mmap` all get the same rotated picture.
+
+**The frame's width and height swap, because turning a picture upright does.**
+The camera's 1920×1080 frame turned 90° is 1080×1920, and that is what the node
+delivers: a 1920×1080 or a 1080×1920 request both find the same camera mode and
+come back as a 1080×1920 frame, reported by `G_FMT` and by the buffer sizes.
+Each pixel maps 1:1 — nothing is scaled, nothing is cropped, and there are no
+black margins.
+
+That is the difference from a reader-side `ffmpeg -vf transpose=1`: both give
+the same picture, but this switch also changes the frame size to match it, so a
+landscape request does not leave a portrait scene letterboxed inside it.
+
+`ENUM_FRAMESIZES` lists the transposed sizes while the switch is on, so a
+program that enumerates and then asks for a listed size gets exactly that size.
+
 
 ## What it is not
 

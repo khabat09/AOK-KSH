@@ -153,6 +153,11 @@ static bool video_node_exists(CameraCapturePosition position) {
 #define VIDEO_DEFAULT_HEIGHT 480
 #define VIDEO_DEFAULT_FPS 30.0
 
+// A still is requested as soon as a buffer is ready, but not before the
+// sensor has settled; this is how often the warm-up gate is re-checked. The
+// gate itself has a ceiling, so the retries end.
+static const int64_t kCameraPhotoSettleRetryNanoseconds = 100 * NSEC_PER_MSEC;
+
 // ---- guest struct marshalling -----------------------------------------------
 //
 // Both layouts here are little-endian, so fields are copied by offset. The
@@ -279,6 +284,83 @@ static inline uint8_t video_clamp8(int value) {
     if (value > 255)
         return 255;
     return (uint8_t) value;
+}
+
+// Rotate a BGRA frame 90 degrees CLOCKWISE into the SAME width x height
+// rectangle, which is what the node promised in S_FMT: the scene is contained
+// in the frame and the margins it does not cover are black.
+//
+// The direction is measured, not assumed. Held upright, this phone's sensor
+// frame is the scene turned 90 degrees COUNTER-clockwise: the scene's
+// bottom-left appears at the frame's bottom-right, and the scene's bottom-right
+// at the frame's top-right (reported from an iPhone 16 Pro Max with the
+// setting off). Undoing that is a 90 degree CLOCKWISE turn, so for destination
+// pixel (u across, v down) this samples the frame at
+//
+//     srcRow = (1 - u) * height
+//     srcCol = v * width
+//
+// The row comes from the ACROSS coordinate and the column from the DOWN one:
+// that axis swap is what makes it a rotation rather than a flip. Three earlier
+// versions failed for exactly that reason -- each paired a swap with a flip on
+// both terms, which is a mirror, and each was caught only by drawing corner
+// markers through the real function and comparing (see the commit message):
+//
+//     (u, v)          -> rotate 90 CCW of the input, i.e. no correction
+//     (v, 1-u)        -> upside down (two turns the same way = 180)
+//     (u, v) w/ col flip -> mirrored about the vertical axis
+//     (1-u, v)        -> the correct clockwise turn used below
+//
+// Not an in-place rotation. A 640x480 frame turned 90 degrees needs 480x640 to
+// hold it; inside a 640x480 rectangle it fits scaled into the centre, so this
+// maps each destination pixel back to its source (inverse mapping, so no gaps)
+// and writes black where the source rectangle does not reach. A program that
+// wants the full resolution should leave the setting off and transpose itself.
+static void video_rotate_bgra(const uint8_t *src, size_t srcStride,
+                              int width, int height,
+                              uint8_t *dst, size_t dstStride,
+                              int dstWidth, int dstHeight) {
+    // The rotated scene is height pixels wide and width pixels tall. Fit it
+    // inside the destination canvas: the limiting axis is whichever of the two
+    // ratios is smaller, and the other keeps the aspect ratio.
+    //
+    // When the canvas is exactly the scene -- dstWidth == height and
+    // dstHeight == width -- the fit is 1.0 and nothing is scaled or blanked.
+    // That is the normal case for a rotated node, whose dimensions are the
+    // camera's swapped. A canvas of any other shape is letterboxed rather than
+    // stretched, because a wrong aspect ratio is worse than margins.
+    double fit = MIN((double) dstWidth / (double) height,
+                     (double) dstHeight / (double) width);
+    double sceneW = (double) height * fit;   // scene width  (comes from height)
+    double sceneH = (double) width * fit;    // scene height (comes from width)
+    double offX = ((double) dstWidth - sceneW) / 2.0;
+    double offY = ((double) dstHeight - sceneH) / 2.0;
+
+    memset(dst, 0, dstStride * (size_t) dstHeight);
+    for (int y = 0; y < dstHeight; y++) {
+        double v = ((double) y - offY) / sceneH;   // 0..1 down the scene
+        if (v < 0.0 || v >= 1.0)
+            continue;
+        uint8_t *out = dst + (size_t) y * dstStride;
+        for (int x = 0; x < dstWidth; x++) {
+            double u = ((double) x - offX) / sceneW;   // 0..1 across the scene
+            if (u < 0.0 || u >= 1.0)
+                continue;
+            // Counter-clockwise, per the derivation above.
+            int srcRow = (int) ((1.0 - u) * (double) height);
+            int srcCol = (int) (v * (double) width);
+            if (srcRow < 0) srcRow = 0;
+            if (srcRow >= height) srcRow = height - 1;
+            if (srcCol < 0) srcCol = 0;
+            if (srcCol >= width) srcCol = width - 1;
+            const uint8_t *s = src + (size_t) srcRow * srcStride + (size_t) srcCol * 4;
+            uint8_t *d = out + (size_t) x * 4;
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = s[3];
+        }
+    }
 }
 
 // Full-range BT.601, which is what the device reports through
@@ -460,6 +542,18 @@ typedef struct {
     // ffmpeg's v4l2 demuxer takes one read as one packet.
     NSData *_readFrame;
     NSMutableData *_scratch;
+
+    // Still-photo mode: the node's size is served by AVCapturePhotoOutput,
+    // one capture per buffer, instead of by the video stream. _photoPending
+    // keeps at most one capture in flight; _photoGeneration drops a photo
+    // that arrives after S_FMT or STREAMOFF changed what it was for.
+    BOOL _photoMode;
+    BOOL _photoPending;
+    BOOL _photoAllowed;
+    BOOL _photoForRead;
+    BOOL _rotationAtConfigure;
+    uint64_t _photoGeneration;
+    dispatch_queue_t _photoQueue;
 }
 
 @property (nonatomic, assign) struct fd *guestFD;
@@ -498,6 +592,10 @@ typedef struct {
 - (ssize_t)readInto:(void *)buffer size:(size_t)size
         nonBlocking:(BOOL)nonBlocking;
 - (int)pollMask;
+
+- (void)requestPhotoIfNeeded;
+- (void)beginPhotoCapture;
+- (void)photoFinished:(NSData *)jpeg error:(int)error generation:(uint64_t)generation;
 @end
 
 @implementation CameraDeviceFile
@@ -509,6 +607,7 @@ typedef struct {
         cond_init(&_frameReady);
         cond_init(&_readReady);
         _hostFD = -1;
+        _photoQueue = dispatch_queue_create("aok.camera.photo", DISPATCH_QUEUE_SERIAL);
         // NV12 is the node's default, and the camera's own format: S_FMT
         // answers from this until the guest asks for something else.
         _pixelFormat = V4L2_PIX_FMT_NV12;
@@ -533,11 +632,25 @@ typedef struct {
     free(_buffers);
     _buffers = NULL;
     self.bufferCount = 0;
+    // A photo in flight was for these buffers; its completion must not fill
+    // one of the next set.
+    _photoGeneration++;
+    _photoPending = NO;
 }
 
 - (int)attach {
     if (!video_node_exists(self.position))
         return _ENODEV;
+    // The size a fresh node starts at: the user's Default Resolution setting if
+    // one is stored, else 640x480. Until now this was bypassed entirely -- the
+    // node always opened at the constant and only a guest's S_FMT moved it,
+    // which made the setting do nothing. A program that asks for its own size
+    // still overrules this immediately.
+    CGSize preferred = [CameraCapture guestDefaultSize];
+    if (preferred.width > 0 && preferred.height > 0) {
+        self.width = (int) preferred.width;
+        self.height = (int) preferred.height;
+    }
     int err = [CameraCapture.sharedCapture startWithPosition:self.position
                                                      width:self.width
                                                     height:self.height
@@ -550,6 +663,13 @@ typedef struct {
     self.width = CameraCapture.sharedCapture.width;
     self.height = CameraCapture.sharedCapture.height;
     self.frameRate = CameraCapture.sharedCapture.frameRate;
+    // attach() configures the video pipeline (a fresh node is NV12), so the
+    // first MJPEG S_FMT is not "unchanged" and gets to choose the still path.
+    lock(&_lock, 0);
+    _photoMode = NO;
+    _photoAllowed = NO;
+    _rotationAtConfigure = [CameraCapture guestRotationEnabled];
+    unlock(&_lock);
     return 0;
 }
 
@@ -637,12 +757,19 @@ typedef struct {
     if (pixelFormat != V4L2_PIX_FMT_NV12 && pixelFormat != V4L2_PIX_FMT_YUYV &&
             pixelFormat != V4L2_PIX_FMT_MJPEG)
         return _EINVAL;
-    if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192)
         return _EINVAL;
     // The conversions all work on pairs and rows; an odd size is not something
     // this device can produce.
     if ((width & 1) != 0 || (height & 1) != 0)
         return _EINVAL;
+
+    // A still needs a format that can carry a JPEG. The app's switch makes
+    // that opt-in, because the still pipeline produces one photo per capture
+    // rather than a 30 fps stream, and the same size is also a video size.
+    BOOL rotate = [CameraCapture guestRotationEnabled];
+    BOOL includePhoto = (pixelFormat == V4L2_PIX_FMT_MJPEG &&
+                         [CameraCapture guestStillPhotoEnabled]);
 
     lock(&_lock, 0);
     if (_streaming) {
@@ -650,23 +777,40 @@ typedef struct {
         return _EBUSY;
     }
     BOOL unchanged = (width == self.width && height == self.height &&
-                      pixelFormat == self.pixelFormat);
+                      pixelFormat == self.pixelFormat &&
+                      includePhoto == _photoAllowed &&
+                      rotate == _rotationAtConfigure);
     unlock(&_lock);
 
     int actualWidth = width, actualHeight = height;
     if (!unchanged) {
         int err = [CameraCapture.sharedCapture reconfigureWidth:width
                                                          height:height
+                                                 includingPhoto:includePhoto
                                                        outWidth:&actualWidth
                                                       outHeight:&actualHeight];
         if (err < 0)
             return err;
+    }
+    BOOL photo;
+    if (unchanged) {
+        lock(&_lock, 0);
+        photo = _photoMode;
+        unlock(&_lock);
+    } else {
+        photo = [CameraCapture.sharedCapture photoMode];
     }
 
     lock(&_lock, 0);
     self.width = actualWidth;
     self.height = actualHeight;
     self.pixelFormat = pixelFormat;
+    _photoMode = photo;
+    _photoAllowed = includePhoto;
+    _rotationAtConfigure = rotate;
+    // Anything already in flight was for the old geometry.
+    _photoGeneration++;
+    _photoPending = NO;
     // V4L2 frees the buffers when the format changes; the guest has to
     // REQBUFS again, and its old mappings stop being the device's.
     [self freeBuffers];
@@ -763,6 +907,8 @@ typedef struct {
     state->filled = NO;
     state->bytesused = 0;
     unlock(&_lock);
+    // In still mode a queued buffer is the request for the next photo.
+    [self requestPhotoIfNeeded];
     return 0;
 }
 
@@ -802,6 +948,10 @@ typedef struct {
             state->queued = NO;
             state->bytesused = 0;
             unlock(&_lock);
+            // One still per buffer: the next capture starts only once the
+            // guest has taken this one, so a still node cannot run ahead of
+            // its reader and fill every buffer with the same scene.
+            [self requestPhotoIfNeeded];
             return 0;
         }
         if (nonBlocking) {
@@ -824,20 +974,33 @@ typedef struct {
         return _EINVAL;
     }
     assert(!_streaming);
+    // Anything captured for a read() no longer has a reader.
+    _photoGeneration++;
+    _photoPending = NO;
     _streaming = YES;
     _error = NO;
     unlock(&_lock);
 
     // The session may have been interrupted by the app going to the
     // background; STREAMON is where a guest asks for frames again.
-    if (!CameraCapture.sharedCapture.isRunning)
-        return [CameraCapture.sharedCapture resume];
+    if (!CameraCapture.sharedCapture.isRunning) {
+        int err = [CameraCapture.sharedCapture resume];
+        if (err < 0)
+            return err;
+    }
+    // A still node produces nothing until asked, so STREAMON with a buffer
+    // already queued asks now rather than waiting for a QBUF that may not
+    // come.
+    [self requestPhotoIfNeeded];
     return 0;
 }
 
 - (int)stopStreaming {
     lock(&_lock, 0);
     _streaming = NO;
+    // A capture in flight belongs to the stream that just ended.
+    _photoGeneration++;
+    _photoPending = NO;
     for (uint32_t i = 0; i < self.bufferCount; i++) {
         _buffers[i].queued = NO;
         _buffers[i].filled = NO;
@@ -874,12 +1037,158 @@ typedef struct {
 }
 
 
+#pragma mark - Still photos
+
+// Starts a capture when the node is in still mode, something wants a frame,
+// and no capture is in flight. One outstanding capture keeps this a still
+// device: a 12 MP photo takes long enough that a queue of them would be a
+// backlog of stale scenes.
+- (void)requestPhotoIfNeeded {
+    BOOL need = NO;
+    BOOL forRead = NO;
+    lock(&_lock, 0);
+    if (_photoMode && !_photoPending && !_error) {
+        if (_streaming && _hostFD >= 0) {
+            for (uint32_t i = 0; i < self.bufferCount; i++) {
+                if (_buffers[i].queued && !_buffers[i].filled && !_buffers[i].filling) {
+                    need = YES;
+                    break;
+                }
+            }
+        } else {
+            // read() has no buffer table; the photo goes to _readFrame.
+            need = (_readFrame == nil);
+            forRead = need;
+        }
+        if (need) {
+            _photoPending = YES;
+            _photoForRead = forRead;
+        }
+    }
+    unlock(&_lock);
+    if (need)
+        [self beginPhotoCapture];
+}
+
+- (void)beginPhotoCapture {
+    // A retry can outlive the request: S_FMT, STREAMOFF or close clears the
+    // pending flag, and there is nothing left to take the picture for.
+    lock(&_lock, 0);
+    BOOL live = _photoPending && _photoMode;
+    unlock(&_lock);
+    if (!live)
+        return;
+
+    // The photo pipeline runs its own focus and exposure, but the sensor's
+    // loops are still converging after a fresh S_FMT. Wait on the same gate
+    // the video path uses; its ceiling means this always ends.
+    if (![CameraCapture.sharedCapture framesSettled]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kCameraPhotoSettleRetryNanoseconds),
+                       _photoQueue, ^{
+            [self beginPhotoCapture];
+        });
+        return;
+    }
+
+    uint64_t generation;
+    lock(&_lock, 0);
+    generation = _photoGeneration;
+    unlock(&_lock);
+
+    int err = [CameraCapture.sharedCapture capturePhotoWithCompletion:
+        ^(NSData *jpeg, int error) {
+            [self photoFinished:jpeg error:error generation:generation];
+        }];
+    if (err < 0) {
+        lock(&_lock, 0);
+        if (generation == _photoGeneration) {
+            _photoPending = NO;
+            _dropped++;
+        }
+        unlock(&_lock);
+    }
+}
+
+- (void)photoFinished:(NSData *)jpeg error:(int)error generation:(uint64_t)generation {
+    BOOL wake = NO;
+    lock(&_lock, 0);
+    // S_FMT or STREAMOFF happened while the sensor was working: this picture
+    // is of a geometry the guest no longer has, and its pending flag now
+    // belongs to a later request.
+    if (generation != _photoGeneration) {
+        unlock(&_lock);
+        return;
+    }
+    _photoPending = NO;
+    if (error < 0 || jpeg == nil) {
+        _dropped++;
+        unlock(&_lock);
+        return;
+    }
+    if (!_photoForRead) {
+        if (!_streaming || _hostFD < 0) {
+            // STREAMOFF while the sensor was working.
+            _dropped++;
+            unlock(&_lock);
+            return;
+        }
+        int found = -1;
+        for (uint32_t i = 0; i < self.bufferCount; i++) {
+            if (_buffers[i].queued && !_buffers[i].filled && !_buffers[i].filling) {
+                found = (int) i;
+                break;
+            }
+        }
+        if (found < 0) {
+            _dropped++;
+        } else {
+            video_buffer_state *state = &_buffers[found];
+            size_t frameLength = jpeg.length;
+            if (frameLength > _sizeimage)
+                frameLength = _sizeimage;
+            ssize_t wrote = pwrite(_hostFD, jpeg.bytes, frameLength,
+                                   (off_t) found * (off_t) _stride);
+            if (wrote != (ssize_t) frameLength) {
+                _dropped++;
+            } else {
+                state->bytesused = (uint32_t) frameLength;
+                state->sequence = _sequence++;
+                clock_gettime(CLOCK_MONOTONIC, &state->timestamp);
+                state->filled = YES;
+                notify(&_frameReady);
+                wake = YES;
+            }
+        }
+    } else if (_readFrame == nil) {
+        if (_streaming) {
+            // The node moved to buffer streaming while the write() photo was
+            // being taken; this frame has no reader.
+            _dropped++;
+            unlock(&_lock);
+            return;
+        }
+        _readFrame = jpeg;
+        notify(&_readReady);
+        wake = YES;
+    } else {
+        // A reader that has not taken the previous frame keeps it; this one
+        // is the frame after it, as the video path treats a backlog.
+        _dropped++;
+    }
+    unlock(&_lock);
+    if (wake && self.guestFD != NULL)
+        poll_wakeup(self.guestFD, POLL_READ);
+}
+
 #pragma mark - read()
 
 - (ssize_t)readInto:(void *)buffer size:(size_t)size nonBlocking:(BOOL)nonBlocking {
     if (size == 0)
         return 0;
     for (;;) {
+        // A still node has nothing waiting unless it was asked; read() is the
+        // ask. In video mode this does nothing.
+        [self requestPhotoIfNeeded];
         lock(&_lock, 0);
         if (_error) {
             unlock(&_lock);
@@ -947,6 +1256,15 @@ typedef struct {
     int height = (int) CVPixelBufferGetHeight(pixelBuffer);
     if (width <= 0 || height <= 0)
         return;
+    // In still mode the video stream is only the photo pipeline's live view:
+    // the frame the guest gets comes from -capturePhotoWithCompletion:. Not
+    // counted as dropped -- nothing the guest asked for was lost.
+    BOOL photoMode;
+    lock(&_lock, 0);
+    photoMode = _photoMode;
+    unlock(&_lock);
+    if (photoMode)
+        return;
     if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
         return;
     // What the converters below take: the buffer's own bytes when it is BGRA
@@ -973,12 +1291,22 @@ typedef struct {
     error = _error;
     unlock(&_lock);
 
+    // The rotate setting is read once per frame so a Settings change takes
+    // effect on the next frame rather than needing the node reopened.
+    BOOL rotate = [CameraCapture guestRotationEnabled];
+
     // A frame in flight while S_FMT reconfigures is not the size the guest
     // asked for; dropping it is what a driver does with a stale buffer. It is
     // counted: a stream that never yields is either a camera producing nothing
     // or one producing sizes this device refuses, and from the guest those
     // are identical.
-    if (error || width != expectedWidth || height != expectedHeight) {
+    //
+    // With rotation on the camera's frame is the node's turned upright, so the
+    // pixel buffer legitimately arrives with the node's axes swapped.
+    BOOL rightSize =
+        (width == expectedWidth && height == expectedHeight) ||
+        (rotate && width == expectedHeight && height == expectedWidth);
+    if (error || !rightSize) {
         lock(&_lock, 0);
         _dropped++;
         unlock(&_lock);
@@ -986,9 +1314,46 @@ typedef struct {
         return;
     }
 
+    // The sensor's first frames are not focused, exposed or white balanced
+    // yet. A live view hides that; a still capture does not, because read() and
+    // ffmpeg's -frames:v 1 are given exactly one frame and it is the first one.
+    // Those frames are withheld rather than delivered, so the one frame a
+    // still capture gets is a photograph instead of the sensor warming up. Not
+    // counted as dropped: nothing was lost, the camera had nothing to give yet.
+    // Bounded by CameraCapture's warm-up ceiling.
+    if (![CameraCapture.sharedCapture framesSettled]) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+
     NSData *jpeg = nil;
     NSMutableData *scratch = nil;
     size_t length = 0;
+    NSMutableData *rotated = nil;
+    if (rotate) {
+        // One BGRA copy, rotated, that every format below converts from. The
+        // canvas is the node's own size -- the camera's frame turned upright --
+        // so a format that is the exact swap maps 1:1: no scaling, no margins,
+        // and none of the page cut off.
+        int nodeWidth = expectedWidth;
+        int nodeHeight = expectedHeight;
+        size_t dstStride = (size_t) nodeWidth * 4;
+        rotated = [NSMutableData dataWithLength:dstStride * (size_t) nodeHeight];
+        if (rotated == nil) {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+            return;
+        }
+        // srcStride is the source's row length in both cases: the locked
+        // CVPixelBuffer's own when it is BGRA, the normalised copy's when not.
+        video_rotate_bgra(base, srcStride, width, height,
+                          rotated.mutableBytes, dstStride,
+                          nodeWidth, nodeHeight);
+        base = rotated.bytes;
+        srcStride = dstStride;
+        // Everything below encodes the canvas, not the camera's frame.
+        width = nodeWidth;
+        height = nodeHeight;
+    }
     if (format == V4L2_PIX_FMT_MJPEG) {
         jpeg = video_bgra_to_jpeg(base, srcStride, width, height);
         if (jpeg == nil) {
@@ -1336,8 +1701,11 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
 
             if (nr == V4L2_NR_TRY_FMT) {
                 int actualWidth = width, actualHeight = height;
+                BOOL includePhoto = (pixelFormat == V4L2_PIX_FMT_MJPEG &&
+                                     [CameraCapture guestStillPhotoEnabled]);
                 if (![CameraCapture.sharedCapture nearestSizeToWidth:width
                                                               height:height
+                                                      includingPhoto:includePhoto
                                                             outWidth:&actualWidth
                                                            outHeight:&actualHeight])
                     return _EINVAL;
@@ -1498,7 +1866,14 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
                 return _EINVAL;
             uint8_t *p = arg;
             uint32_t index = video_rd32(p + 0);
-            NSArray<NSValue *> *sizes = CameraCapture.sharedCapture.supportedFrameSizes;
+            uint32_t pixelFormat = video_rd32(p + 4);
+            // The still size is a size the caller can ask for only when it
+            // chooses MJPEG and has the app's still switch on; advertising it
+            // for NV12 would be a size S_FMT then refuses.
+            BOOL includePhoto = (pixelFormat == V4L2_PIX_FMT_MJPEG &&
+                                 [CameraCapture guestStillPhotoEnabled]);
+            NSArray<NSValue *> *sizes =
+                [CameraCapture.sharedCapture supportedFrameSizesIncludingPhoto:includePhoto];
             if (index >= sizes.count)
                 return _EINVAL;
             CGSize size = sizes[index].CGSizeValue;

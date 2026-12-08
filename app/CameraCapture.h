@@ -52,14 +52,38 @@ typedef NS_ENUM(int, CameraCapturePosition) {
 + (BOOL)guestAccessAllowed;
 + (void)setGuestAccessAllowed:(BOOL)allowed;
 
+// Rotate frames 90 degrees counter-clockwise so a phone held upright gives
+// upright pictures. Off by default: V4L2 devices do not rotate.
++ (BOOL)guestRotationEnabled;
++ (void)setGuestRotationEnabled:(BOOL)enabled;
+
+// The size a freshly opened node starts at; CGSizeZero when unset, which means
+// 640x480. A guest that asks for its own size with S_FMT is unaffected.
++ (CGSize)guestDefaultSize;
++ (void)setGuestDefaultSize:(CGSize)size;
+
+// Serve an MJPEG request for the largest still size through the photo
+// pipeline instead of the video one. Off by default: a photo is one frame per
+// capture, not a 30 fps stream, and a program that asked for video should get
+// video. The photo pipeline runs the still-image ISP (multi-frame fusion,
+// noise reduction), so the same 12 MP picture is cleaner than a video frame.
++ (BOOL)guestStillPhotoEnabled;
++ (void)setGuestStillPhotoEnabled:(BOOL)enabled;
+
 // Everything a front-end can ask about the hardware without opening it.
 + (NSString *)nameForPosition:(CameraCapturePosition)position;
-- (NSArray<NSValue *> *)supportedFrameSizes;    // NSValue of CGSize
+// Sizes the device can deliver. With includePhoto the largest size the photo
+// pipeline can return synchronously is appended when it is not already a video
+// size; the caller passes YES only for the format that can carry it (MJPEG).
+- (NSArray<NSValue *> *)supportedFrameSizesIncludingPhoto:(BOOL)includePhoto;    // NSValue of CGSize
 - (double)maxFrameRate;
 
 // What a requested size will actually become: the nearest size the device can
-// deliver, or NO when nothing is within reach. No session is started.
+// deliver, or NO when nothing is within reach. No session is started. With
+// includePhoto a request that matches the still size reports it, and the
+// geometry is the photo pipeline's.
 - (BOOL)nearestSizeToWidth:(int)width height:(int)height
+              includingPhoto:(BOOL)includePhoto
                  outWidth:(int *)outWidth outHeight:(int *)outHeight;
 
 // Start, or join. The first caller asks for camera permission -- blocking, as
@@ -78,8 +102,11 @@ typedef NS_ENUM(int, CameraCapturePosition) {
 // Change the geometry of the running stream. Only legal while nothing is
 // streaming (V4L2 requires S_FMT before REQBUFS); a front-end answers _EBUSY
 // itself once it has buffers queued. Returns 0 or a negative guest errno, and
-// the size actually configured through the out parameters.
+// the size actually configured through the out parameters. With includePhoto
+// this may switch the session to the still-photo pipeline, which the front-end
+// learns from -photoMode.
 - (int)reconfigureWidth:(int)width height:(int)height
+           includingPhoto:(BOOL)includePhoto
               outWidth:(int *)outWidth outHeight:(int *)outHeight;
 
 // Frames per second, live. Clamped to what the active format supports; returns
@@ -99,6 +126,24 @@ typedef NS_ENUM(int, CameraCapturePosition) {
 // _EIO and the listener is told, so a poller wakes rather than waiting for a
 // frame that will not come.
 - (void)revoke;
+
+// Whether the sensor has finished its warm-up. A frame captured before that
+// is not focused or exposed yet, and for a still capture -- one frame -- it is
+// the only frame, so the front-end withholds frames until this is YES.
+- (BOOL)framesSettled;
+
+// Whether the current geometry is served by the still-photo pipeline rather
+// than the video one. When YES the video frames are not the picture: the
+// front-end asks for one photo per buffer with -capturePhotoWithCompletion:.
+- (BOOL)photoMode;
+
+// One still, encoded as JPEG, at the node's current size. Asynchronous: the
+// completion runs once, on an internal queue, with either the JPEG or a
+// negative guest errno. Only legal in photo mode with the session running.
+// iOS's 24 MP size is deliberately not used: it is only produced by deferred
+// photo delivery, whose result is a low-resolution proxy and whose final image
+// exists only in the photo library (see AVCapturePhotoOutput.h).
+- (int)capturePhotoWithCompletion:(void (^)(NSData *jpeg, int error))completion;
 
 - (BOOL)isRunning;
 - (int)width;
