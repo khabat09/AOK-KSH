@@ -1,6 +1,71 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "NSCameraUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In AOK-Workstation laufende Programme dürfen über die Aufnahmeknoten /dev/video0 (hinten) und /dev/video1 (vorne) die Kamera verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programs running in AOK-Workstation will be allowed to use the camera, through the capture nodes /dev/video0 (back) and /dev/video1 (front)."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los programas que se ejecutan en AOK-Workstation podrán usar la cámara a través de los nodos de captura /dev/video0 (trasera) y /dev/video1 (frontal)."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les programmes exécutés dans AOK-Workstation pourront utiliser la caméra via les nœuds de capture /dev/video0 (arrière) et /dev/video1 (avant)."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "AOK-Workstation で実行されるプログラムが、取り込みノード /dev/video0（背面）と /dev/video1（前面）を通じてカメラを使用できるようになります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "AOK-Workstation에서 실행 중인 프로그램이 캡처 노드 /dev/video0(후면)과 /dev/video1(전면)을 통해 카메라를 사용할 수 있습니다."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programas em execução no AOK-Workstation poderão usar a câmera pelos nós de captura /dev/video0 (traseira) e /dev/video1 (frontal)."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Программы, запущенные в AOK-Workstation, смогут использовать камеру через узлы захвата /dev/video0 (задняя) и /dev/video1 (передняя)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 AOK-Workstation 中运行的程序将可以通过采集节点 /dev/video0（后置）和 /dev/video1（前置）使用相机。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 AOK-Workstation 中執行的程式將可以透過擷取節點 /dev/video0（後置）與 /dev/video1（前置）使用相機。"
+          }
+        }
+      }
+    },
     "CFBundleDisplayName" : {
       "comment" : "Bundle display name",
       "extractionState" : "extracted_with_value",

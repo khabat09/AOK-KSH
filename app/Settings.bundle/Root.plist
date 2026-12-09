@@ -56,6 +56,124 @@
 		</dict>
 		<dict>
 			<key>FooterText</key>
+			<string>Lets programs in the guest use the cameras through /dev/video0 (back) and /dev/video1 (front).
+
+Off unless you turn it on. iOS asks for camera permission the first time a program opens a node, and this switch is a second gate on top of that: with it off, opening either node fails with EACCES. Turning it off while a program is capturing stops the capture.
+
+One program can use a camera at a time; a second open of the same node fails with EBUSY.</string>
+			<key>Title</key>
+			<string>Camera</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>ISHGuestCameraAllowed</string>
+			<key>Title</key>
+			<string>Guest Camera Access</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>Rotates every captured frame 90 degrees clockwise, so a phone held upright gives upright pictures.
+
+The cameras produce frames the way the sensor is mounted: landscape. Hold the phone in portrait and a page of text comes out sideways, reading bottom-to-top, with what should be the bottom left of the scene at the bottom right of the frame. With this on, that page reads normally. Stills, video and read() are all affected.
+
+Off unless you turn it on, and off is what every other V4L2 device does: no rotation, leaving it to the program (ffmpeg -vf transpose=1). Turn it on if you want upright frames without changing your commands.
+
+Width and height swap with the rotation, because turning a picture upright does: a 1920x1080 request becomes a 1080x1920 portrait frame. Every pixel maps one to one, so nothing is scaled, nothing is cropped, and there are no black bars. Programs that expect the sensor's landscape layout should leave this off.</string>
+			<key>Title</key>
+			<string>Rotate Camera Frames</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>ISHGuestCameraRotate90</string>
+			<key>Title</key>
+			<string>Rotate Frames 90° Clockwise</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+					<key>FooterText</key>
+			<string>Frames come from the sensor sideways: holding the phone upright gives a picture turned 90 degrees. This turns every frame 90 degrees clockwise, before it is converted, so NV12, YUYV, MJPEG and read() all see the same upright picture.
+
+The frame's width and height swap with it, because turning a picture upright does. A 1920x1080 request becomes a 1080x1920 portrait frame, mapped one pixel to one pixel: nothing is scaled, nothing is cropped, and there are no black bars.
+
+Leave this off if your program rotates frames itself (ffmpeg -vf transpose=1); doing both turns the picture a second time.</string>
+</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<string>640x480</string>
+			<key>FooterText</key>
+			<string>The size a program is given when it opens /dev/video0 or /dev/video1 without asking for one. Larger sizes are sharper and slower: every frame is converted and copied in the app, and 4K costs roughly 36 times what VGA does.
+
+A program that asks for its own size is not affected by this. ffmpeg picks 640x480 unless you pass -video_size, so pass it as well when you want the larger size for one command:
+
+ffmpeg -f v4l2 -input_format mjpeg -video_size 1920x1080 -i /dev/video0 -frames:v 1 out.jpg
+
+The list offers every size the camera can deliver as video. A camera that cannot do the one you pick answers with the nearest it has, which the program can read back from G_FMT.
+
+4032 x 3024, the 12 MP native still size, is the largest here. The iPhone can also take 24 MP photos (5712 x 4284), but that is the photo pipeline, not a video stream, so it is not in this list.</string>
+			<key>Key</key>
+			<string>ISHGuestCameraDefaultSize</string>
+			<key>Title</key>
+			<string>Default Resolution</string>
+			<key>Titles</key>
+			<array>
+				<string>640 × 480 (VGA)</string>
+				<string>1280 × 720 (HD)</string>
+				<string>1920 × 1080 (Full HD)</string>
+				<string>1920 × 1440</string>
+				<string>2592 × 1944 (5 MP)</string>
+				<string>3264 × 2448 (8 MP)</string>
+				<string>3840 × 2160 (4K)</string>
+				<string>4032 × 3024 (12 MP)</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<string>640x480</string>
+				<string>1280x720</string>
+				<string>1920x1080</string>
+				<string>1920x1440</string>
+				<string>2592x1944</string>
+				<string>3264x2448</string>
+				<string>3840x2160</string>
+				<string>4032x3024</string>
+			</array>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>The camera's still pipeline, for the sharpest single picture. It processes a photo as a photograph -- multi-frame fusion, noise reduction -- instead of taking one frame out of the video stream. Off by default, because a still is one capture at a time, not a video stream.</string>
+			<key>Title</key>
+			<string>Still Photos</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>FooterText</key>
+			<string>When a program asks for Motion-JPEG at the camera's largest size (4032 x 3024), serve it from the still pipeline: one processed photo per capture, about one per second, instead of a video frame. Every other size, and NV12 or YUYV at any size, is untouched, so ordinary video capture does not change.
+
+A still is noticeably cleaner than a video frame of the same size, because the camera combines several exposures and reduces noise before handing it over. ffmpeg -frames:v 1 works as before; with rotation on, ask for 4032 x 3024 and the node delivers a 3024 x 4032 upright still.
+
+iOS can also take 24 MP photos (5712 x 4284), but only through deferred delivery: the app receives a low-resolution proxy and the real image is rendered later by the Photos library. A program has to be handed its bytes now, so 4032 x 3024 is the largest this node can deliver.</string>
+			<key>Key</key>
+			<string>ISHGuestCameraStillPhoto</string>
+			<key>Title</key>
+			<string>12 MP Still Photos (MJPEG)</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
 			<string>Lets AOK-Workstation move cold guest memory out to storage, so a large mostly-idle heap or a background process tree stops counting against the memory iOS allows the app. It will not make a working set that is genuinely too big run well.
 
 Off unless you turn it on: swapping writes to the device's flash, and the swap area takes up that much space in the app's container while it exists. Both settings take effect the next time AOK-Workstation starts, and swap stays off until you have chosen a size as well as switched it on.

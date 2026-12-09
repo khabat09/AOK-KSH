@@ -40,6 +40,8 @@
 #import "NotificationDevice.h"
 #import "LocationDevice.h"
 #import "MicDevice.h"
+#import "CameraDevice.h"
+#import "CameraCapture.h"
 #import "AudioPlayerEngine.h"
 #import "SwapFilePicker.h"
 #import "NSObject+SaneKVO.h"
@@ -4466,6 +4468,45 @@ static TerminalViewController *CreateTerminalViewController(void) {
                                    @"path": @"/dev/mic"});
     }
     EnsureCharacterDevice("/dev/mic", S_IFCHR|0444, dev_make(DYN_DEV_MAJOR, DEV_MIC_MINOR));
+
+    // /dev/video0 (back) and /dev/video1 (front): the camera as a V4L2 capture
+    // node. Registered only where the hardware exists -- the simulator has no
+    // camera, and iOS decides per device -- so a guest that probes /dev finds
+    // no node rather than one that answers ENODEV. Read-only, 0444, like
+    // /dev/mic: nothing here writes to the camera.
+    //
+    // Plain literals for the same reason /dev/mic's are: a localized string
+    // needs nine translations in app/Localizable.xcstrings for
+    // tools/check-string-catalogue.py, and these alerts only appear if
+    // registration fails outright.
+    if ([CameraCapture hardwareAvailableForPosition:CameraCapturePositionBack]) {
+        err = dyn_dev_register((struct dev_ops *) &video_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_VIDEO_MINOR);
+        if (err != 0) {
+            return RecordBootFailure(err,
+                                     @"boot.device.video.failed",
+                                     @"Boot failed while registering camera device",
+                                     @"The filesystem was mounted, but AOK-Workstation could not register /dev/video0.",
+                                     @"Restart AOK-Workstation. If this repeats, open Diagnostics from recovery mode.",
+                                     @{@"root": bootRoot,
+                                       @"guestABI": guestABI ?: @"",
+                                       @"path": @"/dev/video0"});
+        }
+        EnsureCharacterDevice("/dev/video0", S_IFCHR|0444, dev_make(DYN_DEV_MAJOR, DEV_VIDEO_MINOR));
+    }
+    if ([CameraCapture hardwareAvailableForPosition:CameraCapturePositionFront]) {
+        err = dyn_dev_register((struct dev_ops *) &video_dev, DEV_CHAR, DYN_DEV_MAJOR, DEV_VIDEO_FRONT_MINOR);
+        if (err != 0) {
+            return RecordBootFailure(err,
+                                     @"boot.device.video_front.failed",
+                                     @"Boot failed while registering front camera device",
+                                     @"The filesystem was mounted, but AOK-Workstation could not register /dev/video1.",
+                                     @"Restart AOK-Workstation. If this repeats, open Diagnostics from recovery mode.",
+                                     @{@"root": bootRoot,
+                                       @"guestABI": guestABI ?: @"",
+                                       @"path": @"/dev/video1"});
+        }
+        EnsureCharacterDevice("/dev/video1", S_IFCHR|0444, dev_make(DYN_DEV_MAJOR, DEV_VIDEO_FRONT_MINOR));
+    }
 
     // /dev/snd: the ALSA surface. alsa-lib's `hw` PCM plugin opens a control
     // node before it opens the PCM one, so all three are registered here.

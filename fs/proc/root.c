@@ -32,6 +32,7 @@
 // same way for the same reason.
 #include "fs/poll.h"
 #include "fs/virtgpu.h"
+#include "fs/camera.h"
 #include "jit/arm64_mops.h"
 
 extern int console_major;
@@ -1555,6 +1556,24 @@ enum sysfs_node_kind {
     sysfs_render_subsystem,
     sysfs_class_drm,
     sysfs_class_drm_render,
+    // The camera nodes (app/CameraDevice.m), under their own aok-camera
+    // platform device, present only when /dev/video0 and /dev/video1 are.
+    sysfs_dev_char_camera,
+    sysfs_dev_char_camera_front,
+    sysfs_camera_dir,
+    sysfs_camera_uevent,
+    sysfs_camera_subsystem,
+    sysfs_camera_back_dir,
+    sysfs_camera_front_dir,
+    sysfs_camera_back_dev,
+    sysfs_camera_back_uevent,
+    sysfs_camera_back_device,
+    sysfs_camera_front_dev,
+    sysfs_camera_front_uevent,
+    sysfs_camera_front_device,
+    sysfs_class_video4linux,
+    sysfs_class_video4linux_back,
+    sysfs_class_video4linux_front,
 };
 
 // A node is identified by (kind, cpu, index). cpu is -1 except under cpuN/,
@@ -1791,6 +1810,39 @@ static const struct sysfs_node_desc sysfs_node_descs[] = {
     {sysfs_class_tty, sysfs_class, "tty", SYSFS_DIR},
     {sysfs_tty_tty0, sysfs_class_tty, "tty0", SYSFS_DIR},
     {sysfs_tty0_active, sysfs_tty_tty0, "active", SYSFS_REG},
+
+    // The camera (app/CameraDevice.m): /sys/dev/char/<240:10> for the back
+    // camera and <240:11> for the front, the shape v4l2-ctl requires before it
+    // will touch a node at all.
+    //
+    // v4l2-ctl does not probe a node: mi_media_detect_type (utils/common/
+    // media-info.cpp) opens /sys/dev/char/<maj>:<min>/uevent, reads DEVNAME,
+    // and decides from the name whether the file is a `videoN` capture device
+    // at all -- "video" then a digit is MEDIA_TYPE_VIDEO, anything else is
+    // MEDIA_TYPE_UNKNOWN and it exits with "Unable to detect what device
+    // /dev/video0 is" without issuing a single ioctl. So the node is not
+    // reachable by the tools it was built for until this exists, however
+    // correct its QUERYCAP is.
+    //
+    // Both nodes hang off one platform device, as the GPU's render node and
+    // card would, and /sys/class/video4linux lists them: that is where udev
+    // and a program looking for a camera by name look.
+    {sysfs_dev_char_camera, sysfs_dev_char, "240:10", SYSFS_LNK},
+    {sysfs_dev_char_camera_front, sysfs_dev_char, "240:11", SYSFS_LNK},
+    {sysfs_camera_dir, sysfs_platform, "aok-camera", SYSFS_DIR},
+    {sysfs_camera_uevent, sysfs_camera_dir, "uevent", SYSFS_REG},
+    {sysfs_camera_subsystem, sysfs_camera_dir, "subsystem", SYSFS_LNK},
+    {sysfs_camera_back_dir, sysfs_camera_dir, "video0", SYSFS_DIR},
+    {sysfs_camera_front_dir, sysfs_camera_dir, "video1", SYSFS_DIR},
+    {sysfs_camera_back_dev, sysfs_camera_back_dir, "dev", SYSFS_REG},
+    {sysfs_camera_back_uevent, sysfs_camera_back_dir, "uevent", SYSFS_REG},
+    {sysfs_camera_back_device, sysfs_camera_back_dir, "device", SYSFS_LNK},
+    {sysfs_camera_front_dev, sysfs_camera_front_dir, "dev", SYSFS_REG},
+    {sysfs_camera_front_uevent, sysfs_camera_front_dir, "uevent", SYSFS_REG},
+    {sysfs_camera_front_device, sysfs_camera_front_dir, "device", SYSFS_LNK},
+    {sysfs_class_video4linux, sysfs_class, "video4linux", SYSFS_DIR},
+    {sysfs_class_video4linux_back, sysfs_class_video4linux, "video0", SYSFS_LNK},
+    {sysfs_class_video4linux_front, sysfs_class_video4linux, "video1", SYSFS_LNK},
 };
 
 #undef SYSFS_DIR
@@ -1942,6 +1994,19 @@ static int sysfs_node_multiplicity(enum sysfs_node_kind kind) {
     }
     if (kind == sysfs_dev_char_drm || kind == sysfs_gpu_dir || kind == sysfs_class_drm)
         return virtgpu_available() ? 1 : 0;
+    // The camera: /dev/video0 and /dev/video1 exist only in the app, only on a
+    // device with that camera, so their sysfs identity appears with them and
+    // with neither otherwise. camera_sysfs_available() follows the camera
+    // build flag (fs/camera.c). The two nodes are answered separately: the
+    // app registers each camera it finds, and /sys must not describe one it did
+    // not.
+    if (kind == sysfs_dev_char_camera || kind == sysfs_camera_dir ||
+            kind == sysfs_camera_back_dir || kind == sysfs_class_video4linux ||
+            kind == sysfs_class_video4linux_back)
+        return camera_sysfs_available(false) ? 1 : 0;
+    if (kind == sysfs_dev_char_camera_front || kind == sysfs_camera_front_dir ||
+            kind == sysfs_class_video4linux_front)
+        return camera_sysfs_available(true) ? 1 : 0;
     if (kind == sysfs_cpu_dir)
         return sysfs_cpu_count();
     if (kind == sysfs_net_dir)
@@ -2207,6 +2272,23 @@ static size_t sysfs_file_data(struct sysfs_node node, char *buf, size_t bufsize)
         case sysfs_render_uevent:
             return snprintf(buf, bufsize, "MAJOR=%d\nMINOR=%d\nDEVNAME=dri/renderD128\n",
                             DRM_MAJOR, DEV_VIRTGPU_RENDER_MINOR);
+
+        // The camera platform device and its two nodes. DEVNAME is the one
+        // field v4l2-ctl reads: `video` then a digit is what makes it a capture
+        // device rather than an unknown one (the comment over the table rows
+        // has the source).
+        case sysfs_camera_uevent:
+            return snprintf(buf, bufsize, "DRIVER=aok_camera\nMODALIAS=platform:aok-camera\n");
+        case sysfs_camera_back_dev:
+            return snprintf(buf, bufsize, "%d:%d\n", DYN_DEV_MAJOR, DEV_VIDEO_MINOR);
+        case sysfs_camera_back_uevent:
+            return snprintf(buf, bufsize, "MAJOR=%d\nMINOR=%d\nDEVNAME=video0\n",
+                            DYN_DEV_MAJOR, DEV_VIDEO_MINOR);
+        case sysfs_camera_front_dev:
+            return snprintf(buf, bufsize, "%d:%d\n", DYN_DEV_MAJOR, DEV_VIDEO_FRONT_MINOR);
+        case sysfs_camera_front_uevent:
+            return snprintf(buf, bufsize, "MAJOR=%d\nMINOR=%d\nDEVNAME=video1\n",
+                            DYN_DEV_MAJOR, DEV_VIDEO_FRONT_MINOR);
 
         // Always a tty name: this file names a VIRTUAL CONSOLE, and tty1 is
         // the one AOK presents even when the console itself was redirected to
@@ -2542,6 +2624,25 @@ static ssize_t sysfs_readlink(struct mount *UNUSED(mount), const char *path,
             break;
         case sysfs_render_subsystem:
             len = snprintf(target, sizeof(target), "../../../../../class/drm");
+            break;
+        case sysfs_dev_char_camera:
+            len = snprintf(target, sizeof(target), "../../devices/platform/aok-camera/video0");
+            break;
+        case sysfs_dev_char_camera_front:
+            len = snprintf(target, sizeof(target), "../../devices/platform/aok-camera/video1");
+            break;
+        case sysfs_class_video4linux_back:
+            len = snprintf(target, sizeof(target), "../../devices/platform/aok-camera/video0");
+            break;
+        case sysfs_class_video4linux_front:
+            len = snprintf(target, sizeof(target), "../../devices/platform/aok-camera/video1");
+            break;
+        case sysfs_camera_subsystem:
+            len = snprintf(target, sizeof(target), "../../../bus/platform");
+            break;
+        case sysfs_camera_back_device:
+        case sysfs_camera_front_device:
+            len = snprintf(target, sizeof(target), "../../../aok-camera");
             break;
         default:
             return _EINVAL;

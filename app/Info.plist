@@ -135,6 +135,8 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Programs you run in AOK-Workstation, such as ssh, ping and curl, connect to devices on your local network, and other devices can connect to servers you start, such as sshd.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Programs running in AOK-Workstation will be allowed to use the camera, through the capture nodes /dev/video0 (back) and /dev/video1 (front).</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>Programs running in AOK-Workstation will be allowed to track your location in the background.</string>
 	<key>NSLocationAlwaysUsageDescription</key>

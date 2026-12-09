@@ -321,7 +321,7 @@ So that nobody measures these again without a reason.
 | Selectors | Nothing private. What remained after filtering was six of the app's own Swift method names. |
 | Linked libraries | Public frameworks only; no `PrivateFrameworks` path, no `UIWebView`. |
 | Entitlements | Extended virtual addressing, increased memory limit, user fonts, app group. (`get-task-allow` is the development signature.) |
-| Permissions | No camera, microphone, contacts, Bluetooth, motion, speech, tracking or notification API. Photos goes through `PHPicker`, add-only for saving, read-write only for Delete Original, each with a string. MediaPlayer is used for Now Playing only, so no music-library string is owed. |
+| Permissions | Camera is used only for the guest's V4L2 capture nodes (`/dev/video0`, `/dev/video1`), behind `NSCameraUsageDescription` and a Settings switch that defaults to off. Microphone, contacts, Bluetooth, motion, speech, tracking and notification API are not used. Photos goes through `PHPicker`, add-only for saving, read-write only for Delete Original, each with a string. MediaPlayer is used for Now Playing only, so no music-library string is owed. |
 | Audio background mode | The session goes to `.playback` only while the Music engine plays. No silent audio. |
 | Privacy manifests | Present in both bundles; the declared categories match the calls. |
 | LLM consent | Both user send paths go through the per-host sheet; sub-agents inherit the parent's destination; Foundation Models and loopback are exempt. |

@@ -8,6 +8,9 @@
 "Choose Filesystem" = "選擇檔案系統";
 "Terminal (tty1)" = "終端機（tty1）";
 "Session Shell (pts/1)" = "工作階段 Shell（pts/1）";
+"Camera" = "相機";
+"Lets programs in the guest use the cameras through /dev/video0 (back) and /dev/video1 (front).\n\nOff unless you turn it on. iOS asks for camera permission the first time a program opens a node, and this switch is a second gate on top of that: with it off, opening either node fails with EACCES. Turning it off while a program is capturing stops the capture.\n\nOne program can use a camera at a time; a second open of the same node fails with EBUSY." = "允許來賓系統中的程式透過 /dev/video0（後置）與 /dev/video1（前置）使用相機。\n\n除非你開啟它，否則為關閉狀態。程式第一次開啟節點時，iOS 會要求相機權限，而這個開關是在其上疊加的第二道關卡：關閉時，開啟任一節點都會以 EACCES 失敗。若在程式擷取期間關閉它，擷取會停止。\n\n同一時間只能有一個程式使用相機；再次開啟同一節點會以 EBUSY 失敗。";
+"Guest Camera Access" = "來賓相機存取";
 "Simulated Swap" = "模擬交換空間";
 "Lets AOK-Workstation move cold guest memory out to storage, so a large mostly-idle heap or a background process tree stops counting against the memory iOS allows the app. It will not make a working set that is genuinely too big run well.\n\nOff unless you turn it on: swapping writes to the device's flash, and the swap area takes up that much space in the app's container while it exists. Both settings take effect the next time AOK-Workstation starts, and swap stays off until you have chosen a size as well as switched it on.\n\nThe sizes offered here do not know how much room this device actually has. If there is not enough free space for the size you pick, AOK-Workstation leaves swap off rather than quietly making a smaller area than you asked for; \"cat /proc/ish/swap\" in the guest says which of those happened." = "讓 AOK-Workstation 將不常用的客體記憶體移到儲存空間，使大型且大多閒置的堆積或背景程序樹不再計入 iOS 允許 App 使用的記憶體。它無法讓確實過大的工作集順暢執行。\n\n除非你開啟，否則預設為關閉：交換會寫入裝置的快閃記憶體，且交換區存在期間會在 App 容器中佔用相同大小的空間。兩項設定皆在 AOK-Workstation 下次啟動時生效，且必須選擇大小並開啟後，交換空間才會啟用。\n\n此處提供的大小並不知道此裝置實際有多少空間。若可用空間不足以容納你選擇的大小，AOK-Workstation 會保持交換空間關閉，而不會默默建立比你要求更小的交換區；在客體中執行 \"cat /proc/ish/swap\" 可得知發生了哪種情況。";
 "Enable Swap" = "啟用交換空間";
@@ -23,3 +26,19 @@
 "Enable Compressed Memory" = "啟用壓縮記憶體";
 "Compressed Memory Size" = "壓縮記憶體大小";
 "Off" = "關閉";
+"Rotate Camera Frames" = "旋轉相機幀";
+"Rotates every captured frame 90 degrees clockwise, so a phone held upright gives upright pictures.\n\nThe cameras produce frames the way the sensor is mounted: landscape. Hold the phone in portrait and a page of text comes out sideways, reading bottom-to-top, with what should be the bottom left of the scene at the bottom right of the frame. With this on, that page reads normally. Stills, video and read() are all affected.\n\nOff unless you turn it on, and off is what every other V4L2 device does: no rotation, leaving it to the program (ffmpeg -vf transpose=1). Turn it on if you want upright frames without changing your commands.\n\nWidth and height are not swapped. A 640x480 node still delivers 640x480, with the rotated picture scaled to fit inside it, so there are black bars at the sides. Programs that expect the sensor's landscape layout should leave this off." = "將幀順時針旋轉 90°";
+"Camera Resolution" = "相機解析度";
+"The size a program is given when it opens /dev/video0 or /dev/video1 without asking for one. Larger sizes are sharper and slower: every frame is converted and copied in the app, and 4K costs roughly 36 times what VGA does.\n\nA program that asks for its own size is not affected by this. ffmpeg picks 640x480 unless you pass -video_size, so pass it as well when you want the larger size for one command:\n\nffmpeg -f v4l2 -input_format mjpeg -video_size 1920x1080 -i /dev/video0 -frames:v 1 out.jpg\n\nThe list offers the sizes every iPhone camera can deliver. A camera that cannot do the one you pick answers with the nearest it has, which the program can read back from G_FMT." = "預設解析度";
+
+"Still Photos" = "Still Photos";
+"When a program asks for Motion-JPEG at the camera's largest size (4032 x 3024), serve it from the still pipeline: one processed photo per capture, about one per second, instead of a video frame. Every other size, and NV12 or YUYV at any size, is untouched, so ordinary video capture does not change.
+
+A still is noticeably cleaner than a video frame of the same size, because the camera combines several exposures and reduces noise before handing it over. ffmpeg -frames:v 1 works as before; with rotation on, ask for 4032 x 3024 and the node delivers a 3024 x 4032 upright still.
+
+iOS can also take 24 MP photos (5712 x 4284), but only through deferred delivery: the app receives a low-resolution proxy and the real image is rendered later by the Photos library. A program has to be handed its bytes now, so 4032 x 3024 is the largest this node can deliver." = "When a program asks for Motion-JPEG at the camera's largest size (4032 x 3024), serve it from the still pipeline: one processed photo per capture, about one per second, instead of a video frame. Every other size, and NV12 or YUYV at any size, is untouched, so ordinary video capture does not change.
+
+A still is noticeably cleaner than a video frame of the same size, because the camera combines several exposures and reduces noise before handing it over. ffmpeg -frames:v 1 works as before; with rotation on, ask for 4032 x 3024 and the node delivers a 3024 x 4032 upright still.
+
+iOS can also take 24 MP photos (5712 x 4284), but only through deferred delivery: the app receives a low-resolution proxy and the real image is rendered later by the Photos library. A program has to be handed its bytes now, so 4032 x 3024 is the largest this node can deliver.";
+"12 MP Still Photos (MJPEG)" = "12 MP Still Photos (MJPEG)";

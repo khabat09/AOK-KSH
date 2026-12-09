@@ -215,6 +215,12 @@ const struct dev_node_spec dev_dynamic_nodes[] = {
     // construction (no ->write, so a write is EBADF), and 0444 is what /dev
     // publishes for a capture node whose only operation is read.
     {"mic",       0444, DYN_DEV_MAJOR, DEV_MIC_MINOR},
+    // The camera nodes are 0444 for the same reason, and are listed here even
+    // though only the app registers them: this table is what devtmpfs and a
+    // remount of /dev build, and a guest that has the node must be able to
+    // get it back (fs/dev.c, app/AppDelegate.m).
+    {"video0",    0444, DYN_DEV_MAJOR, DEV_VIDEO_MINOR},
+    {"video1",    0444, DYN_DEV_MAJOR, DEV_VIDEO_FRONT_MINOR},
 };
 const size_t dev_dynamic_nodes_count = sizeof(dev_dynamic_nodes)/sizeof(dev_dynamic_nodes[0]);
 
