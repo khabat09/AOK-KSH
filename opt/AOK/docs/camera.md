@@ -238,6 +238,71 @@ landscape request does not leave a portrait scene letterboxed inside it.
 program that enumerates and then asks for a listed size gets exactly that size.
 
 
+## Recording video
+
+All camera settings live in **iOS Settings → AOK-Workstation → Camera** (not
+inside the app). The four controls are:
+
+| Setting | Key | Default |
+| --- | --- | --- |
+| Guest Camera Access | `ISHGuestCameraAllowed` | off |
+| Rotate Frames 90° Clockwise | `ISHGuestCameraRotate90` | off |
+| Default Resolution | `ISHGuestCameraDefaultSize` | 640×480 |
+| 12 MP Still Photos (MJPEG) | `ISHGuestCameraStillPhoto` | off |
+
+### Video only (MJPEG, NV12, YUYV)
+
+```sh
+# 1080p @ 30fps, rotation OFF (landscape)
+ffmpeg -f v4l2 -input_format mjpeg -video_size 1920x1080 \
+  -i /dev/video0 -frames:v 300 -c:v copy video.mkv
+
+# 1080p @ 30fps, rotation ON (upright 1080x1920)
+# Settings → Rotate Frames 90° Clockwise = ON
+ffmpeg -f v4l2 -input_format mjpeg -video_size 1920x1080 \
+  -i /dev/video0 -frames:v 300 -c:v copy video.mkv
+
+# Re-encode for seeking (copy breaks seek in MKV/MP4)
+ffmpeg -f v4l2 -input_format mjpeg -video_size 1920x1080 \
+  -i /dev/video0 -frames:v 300 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -crf 28 video.mp4
+```
+
+### Video + audio
+
+Audio is a separate OSS device `/dev/dsp` (not on the video node). Use `-f oss`:
+
+```sh
+# 640x480 @ 30fps + audio, re-encoded (seekable)
+ffmpeg -f v4l2 -input_format mjpeg -video_size 640x480 -i /dev/video0 \
+       -f oss -i /dev/dsp \
+       -c:v libx264 -preset ultrafast -tune zerolatency -crf 28 \
+       -c:a aac -b:a 128k -af "aresample=async=1" -shortest video.mp4
+```
+
+- `-shortest` stops when either stream ends
+- `-af "aresample=async=1"` resamples audio to match video clock (fixes drift)
+- `/dev/dsp` is always available when the guest has audio; it's not gated by the camera switch
+
+### Still photo (12 MP, MJPEG, requires toggle)
+
+```sh
+# Settings → 12 MP Still Photos (MJPEG) = ON
+# Rotation OFF → 4032x3024 landscape
+ffmpeg -f v4l2 -input_format mjpeg -video_size 4032x3024 \
+  -i /dev/video0 -frames:v 1 -update 1 photo.jpg
+
+# Rotation ON → 3024x4032 upright
+ffmpeg -f v4l2 -input_format mjpeg -video_size 4032x3024 \
+  -i /dev/video0 -frames:v 1 -update 1 photo.jpg
+```
+
+**Framerate notes:**
+- 30fps available up to 1920×1080 (video pipeline)
+- 4032×3024 video pipeline: ~1-10 fps (hardware limit)
+- 4032×3024 still pipeline (toggle ON): ~1 photo/sec, processed (NR, multi-frame)
+
+
 ## What it is not
 
 - **No raw sensor.** iOS exposes no bayer pattern, no exposure registers, no
