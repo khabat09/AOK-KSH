@@ -406,8 +406,8 @@ static const long long kCameraSynchronousPhotoPixels = 4032LL * 3024LL;
     return NO;
 }
 
-- (NSArray<NSValue *> *)supportedFrameSizesIncludingPhoto:(BOOL)includePhoto {
-    AVCaptureDevice *device = [CameraCapture deviceForPosition:_position];
+- (NSArray<NSValue *> *)supportedFrameSizesIncludingPhoto:(BOOL)includePhoto forPosition:(CameraCapturePosition)position {
+    AVCaptureDevice *device = [CameraCapture deviceForPosition:position];
     NSMutableArray<NSValue *> *sizes = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     // What the guest can ask for and get: with rotation on the frames are the
@@ -421,24 +421,25 @@ static const long long kCameraSynchronousPhotoPixels = 4032LL * 3024LL;
         int width = rotate ? dims.height : dims.width;
         int height = rotate ? dims.width : dims.height;
         NSString *key = [NSString stringWithFormat:@"%dx%d", width, height];
-        if ([seen containsObject:key])
-            continue;
-        [seen addObject:key];
-        [sizes addObject:[NSValue valueWithCGSize:CGSizeMake(width, height)]];
+        if (![seen containsObject:key]) {
+            [seen addObject:key];
+            [sizes addObject:[NSValue valueWithCGSize:CGSizeMake(width, height)]];
+        }
     }
-    // The still size, when the caller's format can carry it. It is usually
-    // already a video size; the append matters on a camera whose photo size is
-    // not one of its video formats.
+    // The still size, when the caller's format can carry it.
     if (includePhoto) {
         CMVideoDimensions photo = [self stillPhotoDimensionsForDevice:device];
         if (photo.width > 0) {
             int width = rotate ? photo.height : photo.width;
             int height = rotate ? photo.width : photo.height;
             NSString *key = [NSString stringWithFormat:@"%dx%d", width, height];
-            if (![seen containsObject:key])
+            if (![seen containsObject:key]) {
+                [seen addObject:key];
                 [sizes addObject:[NSValue valueWithCGSize:CGSizeMake(width, height)]];
+            }
         }
     }
+    // Sort for consistent ordering
     [sizes sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
         CGSize sa = a.CGSizeValue, sb = b.CGSizeValue;
         if (sa.width != sb.width)

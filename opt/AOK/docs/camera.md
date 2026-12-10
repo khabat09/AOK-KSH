@@ -33,20 +33,26 @@ waiting for a frame that will not come, and the camera indicator goes out.
 | ioctl | support |
 | --- | --- |
 | `VIDIOC_QUERYCAP` | capture, streaming, read/write |
-| `VIDIOC_ENUM_FMT` / `G_FMT` / `S_FMT` / `TRY_FMT` | `NV12`, `YUYV`, `MJPEG` |
+| `VIDIOC_ENUM_FMT` | `NV12`, `YUYV`, `MJPEG` (`MJPEG` flagged compressed) |
+| `VIDIOC_G_FMT` / `S_FMT` / `TRY_FMT` | the same three; `S_FMT` negotiates odd and oversized requests down to a real sensor mode, and refuses only `0` |
 | `VIDIOC_ENUM_FRAMESIZES` | the sizes the camera can deliver |
-| `VIDIOC_G_PARM` / `S_PARM` | frame rate |
+| `VIDIOC_G_PARM` / `S_PARM` | frame rate; `S_PARM` with a zero `timeperframe` keeps the current rate |
 | `VIDIOC_ENUMINPUT` / `G_INPUT` / `S_INPUT` | one input: the node |
 | `VIDIOC_REQBUFS` / `QUERYBUF` / `QBUF` / `DQBUF` | `MMAP` only, up to 32 buffers |
-| `VIDIOC_STREAMON` / `STREAMOFF`, `mmap` | streaming capture |
+| `VIDIOC_STREAMON` / `STREAMOFF`, `mmap` | streaming capture (`STREAMON` twice is success, as in Linux) |
 | `read(2)` | `MJPEG` frames, one JPEG per call |
-| `VIDIOC_EXPBUF`, controls, tuner, standards, events | `EINVAL` (not offered) |
+| `VIDIOC_QUERYCTRL` / `G_CTRL` | one read-only control, `frames_dropped` |
+| `VIDIOC_EXPBUF`, `CREATE_BUFS` | `EINVAL` (not offered) |
+| everything else (`*_STD`, tuner, events, `*_EXT_CTRLS`, crop, selection, `DBG_*`) | `ENOTTY` (not in the device's ioctl table) |
 
 Defaults: **`NV12`** (the camera's native format, so no conversion), 640×480,
 30 fps. `S_FMT` takes the nearest size the camera supports, the way a real
 driver does — ask for 800×600 and the answer is a real sensor mode, not a
 math problem. The answer is always what the device will actually produce, so
-check `S_FMT`'s result rather than assuming the request.
+check `S_FMT`'s result rather than assuming the request. A width or height past
+every mode — including `0xffffffff`, which is what a caller that cleared its
+struct to `0xff` asks for — is clamped to the largest one rather than refused;
+only a zero width or height is `EINVAL`.
 
 Every guest ABI this tree has is little-endian, so the structs are passed as
 the guest laid them out; `struct v4l2_buffer` is 68 bytes on i386 and 88 on a
@@ -62,12 +68,14 @@ If the program falls behind, it gets the newest frame rather than a queue of
 old ones — a camera is live, not a recording.
 
 ```sh
-# one still, from the back camera
-cat /dev/video0 | head -c 200000 > frame.bin   # crude: may cut the last JPEG
-
-# the honest way — let ffmpeg handle framing
-ffmpeg -f v4l2 -i /dev/video0 -frames:v 1 back.jpg
+# the honest way — let ffmpeg handle framing (it does the S_FMT for you)
+ffmpeg -f v4l2 -input_format mjpeg -i /dev/video0 -frames:v 1 back.jpg
 ```
+
+`read()` delivers a JPEG only when the node is in `MJPEG`, and a fresh node
+starts in `NV12`, so a bare `cat /dev/video0` gets `EINVAL`: choosing the format
+is an ioctl, not something a shell redirect can do. Anything that speaks V4L2
+(a few lines with `VIDIOC_S_FMT` and `read`, or `ffmpeg`) is the way in.
 
 ### `mmap` and `STREAMON`
 
@@ -89,20 +97,18 @@ anything that is not named `videoN` before issuing a single ioctl. That identity
 is published (see `/sys/class/video4linux`), so `v4l2-ctl` works; `ffmpeg` asks
 `QUERYCAP` directly and never looks.
 
-### `v4l2-ctl --all` segfaults: use the individual flags
+### `v4l2-ctl --all`
 
-`v4l2-ctl --all` crashes with `SIGSEGV` on both nodes, at the same instruction
-every time. Each query it makes answers correctly when asked on its own —
-`--info`, `--get-fmt-video`, `--list-formats`, `--list-formats-ext`,
-`--list-ctrls`, `--list-inputs`, `--get-parm`, `--list-framesizes`,
-`--get-standard`, `--get-cropcap` — and runs that list the same flags
-explicitly, without `--all`, complete cleanly. Only the aggregate flag dies, in
-a null dereference inside the guest's libc.
+`v4l2-ctl --all` completes and exits 0, describing the node in one dump.
+Earlier builds crashed in it: the video-overlay probe asks `G_FMT` for a buffer
+type this device does not have, the device answered with a capture format
+anyway, and `v4l2-ctl` read that answer as a `v4l2_window` and freed a field
+that was not a pointer. `G_FMT` now refuses a type the device does not do, as a
+capture-only driver should, so the probe skips cleanly.
 
-Nothing captures through `--all`: it is a human-facing "describe this device"
-dump, and a capture path is `S_FMT` → `REQBUFS` → `mmap` → `STREAMON` →
-`DQBUF`, which never calls it. `ffmpeg`, OpenCV and any ordinary V4L2 client
-are unaffected. Until the cause is found, ask for the parts:
+`--all` is a human-facing "describe this device" dump; a capture path is
+`S_FMT` → `REQBUFS` → `mmap` → `STREAMON` → `DQBUF`, which never calls it. The
+individual flags remain the way to ask for one part:
 
 ```sh
 v4l2-ctl -d /dev/video0 --info --get-fmt-video --list-formats-ext --list-ctrls
@@ -147,7 +153,15 @@ combines several exposures and reduces noise before handing over one JPEG.
 
 It is one photo per capture, about one per second, because that is what a still
 is. NV12, YUYV and every smaller MJPEG size keep the video pipeline, so ordinary
-streaming is unchanged:
+streaming is unchanged.
+
+A still comes out **the size the node advertised**, with no EXIF orientation tag
+left to interpret. AVFoundation expresses a rotated still as landscape pixels
+plus an orientation tag; the device re-encodes that into the pixels, so the
+JPEG's own dimensions are 3024×4032 on an upright node. A consumer that sized
+its buffers from `G_FMT` and never looks at EXIF therefore gets the shape it was
+promised. It costs one decode and one re-encode per still (quality 0.92, above
+the video path's 0.72, since a photograph gets looked at):
 
 ```sh
 ffmpeg -y -f v4l2 -input_format mjpeg -video_size 4032x3024 \
@@ -307,9 +321,40 @@ ffmpeg -f v4l2 -input_format mjpeg -video_size 4032x3024 \
 
 - **No raw sensor.** iOS exposes no bayer pattern, no exposure registers, no
   gain. `VIDIOC_G_CTRL` for brightness or exposure answers `EINVAL`: those are
-  the system camera's, applied by iOS, invisible to the guest.
-- **No other app's camera.** While another app is using the camera, iOS gives
-  this one nothing and the session fails to start (`EIO`).
+  the system camera's, applied by iOS, invisible to the guest. The one control
+  the node offers is a read-only diagnostic, `frames_dropped`: frames the
+  camera produced that never reached a buffer, which is the only way a reader
+  can tell "the camera has not produced a frame yet" from "it is producing
+  frames this device keeps throwing away".
+- **One program at a time.** A second `open()` of either node — another
+  process, or the same one — is `EBUSY`, because iOS gives the app one
+  `AVCaptureSession` and the camera is one physical device. There is no
+  multi-open with per-file-handle formats; two programs cannot stream the
+  sensor at once. Reopening after `close()` is fine.
+- **No extended controls.** `VIDIOC_QUERY_EXT_CTRL` and
+  `VIDIOC_G/S/TRY_EXT_CTRLS` answer `ENOTTY`. The legacy
+  `QUERYCTRL`/`G_CTRL` pair is the supported route, and `v4l2-ctl` falls back
+  to it on its own. `G_EXT_CTRLS` carries a guest pointer to a variable-length
+  array of `struct v4l2_ext_control` (some of whose members are themselves
+  pointers), which this ioctl path cannot marshal — the same seam that makes
+  the device hand out plain `MMAP` buffers rather than dmabuf.
+- **No control events.** `VIDIOC_SUBSCRIBE_EVENT`/`DQEVENT` are `ENOTTY`, so
+  `frames_dropped` is polled rather than pushed. Read it with `VIDIOC_G_CTRL`
+  whenever you want the current count.
+- **`frames_dropped` is at `V4L2_CID_PRIVATE_BASE` (`0x08000000`).** That range
+  is deprecated upstream and `v4l2-compliance` objects to it ("no
+  V4L2_CID_PRIVATE_BASE allowed"), but the deprecated ids are also where
+  `v4l2-ctl`'s legacy control walk looks for driver-defined controls, and
+  moving the id would mean implementing the extended query to be found at all.
+- **No crop, selection, tuner or standards.** `CROPCAP`, `G/S_CROP`,
+  `G/S_SELECTION`, the `*_STD` family and the tuner ioctls are `ENOTTY`:
+  there is nothing to crop (the sensor modes are the sizes) and no analog
+  front end.
+- **`v4l2-compliance` reports four failures by design.** Three are the
+  single-session rule (`second /dev/videoX open`, `for unlimited opens`, and
+  the buffer test's `node2`), which the suite assumes a multi-open device; one
+  is the private-base control id above. Forty-two of forty-six checks pass on
+  both nodes.
 - **Not the app's own viewfinder.** The app has no camera UI of its own today;
   these nodes are the only route to the camera.
 

@@ -47,6 +47,8 @@
 #define V4L2_PIX_FMT_YUYV 0x56595559u
 #define V4L2_PIX_FMT_MJPEG 0x47504a4du
 
+#define V4L2_FMT_FLAG_COMPRESSED 0x0001u
+
 struct v4l2_capability_ {
     uint8_t driver[16], card[32], bus_info[32];
     uint32_t version, capabilities, device_caps, reserved[3];
@@ -62,12 +64,16 @@ struct v4l2_format_ {
     union {
         struct v4l2_pix_format_ pix;
         uint8_t raw[200];
+        // The real union holds v4l2_window, whose pointers make it 8-byte
+        // aligned: a 64-bit guest's fmt starts at 8, an i386 guest's at 4.
+        // This member gives the local copy the same alignment (and therefore
+        // the same sizeof: 208 / 204).
+        unsigned long _align;
     } fmt;
 };
 
 struct v4l2_fmtdesc_ {
-    uint32_t index, type;
-    uint8_t flags;
+    uint32_t index, type, flags;
     uint8_t description[32];
     uint32_t pixelformat;
     uint32_t mbus_code;
@@ -219,7 +225,9 @@ static void check_negotiation(int fd) {
     ck("  and reads", (cap.capabilities & V4L2_CAP_READWRITE) != 0, 1);
 
     // ffmpeg iterates ENUM_FMT until it fails; the three formats are what it
-    // may pick from.
+    // may pick from. The COMPRESSED flag is not decoration: FFmpeg's v4l2
+    // demuxer reads it to decide between its raw and its compressed path, and
+    // a JPEG advertised without it is listed as "Unsupported" and skipped.
     int sawNv12 = 0, sawYuyv = 0, sawMjpeg = 0;
     for (uint32_t i = 0; i < 16; i++) {
         struct v4l2_fmtdesc_ d;
@@ -230,7 +238,14 @@ static void check_negotiation(int fd) {
             break;
         if (d.pixelformat == V4L2_PIX_FMT_NV12) sawNv12 = 1;
         if (d.pixelformat == V4L2_PIX_FMT_YUYV) sawYuyv = 1;
-        if (d.pixelformat == V4L2_PIX_FMT_MJPEG) sawMjpeg = 1;
+        if (d.pixelformat == V4L2_PIX_FMT_MJPEG) {
+            sawMjpeg = 1;
+            ck("  MJPEG is flagged compressed",
+               (d.flags & V4L2_FMT_FLAG_COMPRESSED) != 0, 1);
+        } else {
+            ck("  a raw format is not flagged compressed",
+               (d.flags & V4L2_FMT_FLAG_COMPRESSED) == 0, 1);
+        }
         ck("  a format has a description", d.description[0] != 0, 1);
     }
     ck("ENUM_FMT lists MJPEG", sawMjpeg, 1);
@@ -246,9 +261,12 @@ static void check_negotiation(int fd) {
     uint32_t format = 0, w = 0, h = 0, sizeimage = 0, stride = 0;
     ck("G_FMT of a fresh node", fmt_pix(fd, VIDIOC_G_FMT_, &format, &w, &h, &sizeimage, &stride), 0);
     ck("  defaults to NV12", format == V4L2_PIX_FMT_NV12, 1);
-    ck("  at 640x480", w == 640 && h == 480, 1);
-    ck("  sizeimage is a frame", sizeimage == 640u * 480u * 3u / 2u, 1);
-    ck("  bytesperline is the width", stride == 640, 1);
+    // The size a fresh node reports is the app's Default Resolution setting,
+    // which the user may have changed, so assert the invariants of whatever
+    // size it chose rather than one particular setting's value.
+    ck("  has a sane even geometry", w >= 2 && h >= 2 && (w & 1) == 0 && (h & 1) == 0, 1);
+    ck("  sizeimage is a frame", sizeimage == (uint64_t) w * h * 3 / 2, 1);
+    ck("  bytesperline is the width", stride == w, 1);
 
     // S_FMT answers with what the device will really produce; ask for
     // something no sensor has and the answer is a real one near it.
@@ -276,6 +294,49 @@ static void check_negotiation(int fd) {
     format = 0x12345678;
     ck("S_FMT of an unknown format is EINVAL",
        fmt_pix(fd, VIDIOC_S_FMT_, &format, NULL, NULL, NULL, NULL), -EINVAL);
+    // A size past every mode is negotiated to the largest one, not refused:
+    // that is what a client asking for "the biggest you have" sends.
+    uint32_t huge = V4L2_PIX_FMT_NV12, hw = 0x4000, hh = 0x4000;
+    ck("S_FMT past every mode is negotiated",
+       fmt_pix(fd, VIDIOC_S_FMT_, &huge, &hw, &hh, NULL, NULL), 0);
+    ck("  and lands on a real size", hw > 0 && hh > 0 && hw <= 8192 && hh <= 8192, 1);
+    // 0xffffffff is the same request written the way a caller that cleared its
+    // struct to 0xff writes it; it must clamp too, not read back as -1.
+    uint32_t ffs = V4L2_PIX_FMT_NV12, fw = 0xffffffffu, fh = 0xffffffffu;
+    ck("S_FMT 0xffffffff is negotiated",
+       fmt_pix(fd, VIDIOC_S_FMT_, &ffs, &fw, &fh, NULL, NULL), 0);
+    ck("  and lands on a real size", fw > 0 && fh > 0 && fw <= 8192 && fh <= 8192, 1);
+
+    // TRY_FMT refuses what S_FMT refuses: a client probes with the one and
+    // applies with the other, so an answer the apply rejects is a trap. The
+    // kernel's check_fmt() refuses a format it does not support in both.
+    uint32_t badfmt = 0x12345678;
+    ck("TRY_FMT of an unknown format is EINVAL",
+       fmt_pix(fd, VIDIOC_TRY_FMT_, &badfmt, NULL, NULL, NULL, NULL), -EINVAL);
+    uint32_t zero = V4L2_PIX_FMT_NV12, zw = 0, zh = 0;
+    ck("TRY_FMT of a 0x0 size is EINVAL",
+       fmt_pix(fd, VIDIOC_TRY_FMT_, &zero, &zw, &zh, NULL, NULL), -EINVAL);
+
+    // An enumeration for a format the node does not do is refused, not
+    // answered with another format's list.
+    struct v4l2_frmsizeenum_ badsize;
+    memset(&badsize, 0, sizeof(badsize));
+    badsize.index = 0;
+    badsize.pixel_format = 0x12345678;
+    ck("ENUM_FRAMESIZES of an unknown format is EINVAL",
+       io(fd, VIDIOC_ENUM_FRAMESIZES_, &badsize), -EINVAL);
+
+    // An interval only exists for a size the device produces: answering for an
+    // arbitrary one tells a client a mode exists that then negotiates to a
+    // different size.
+    struct v4l2_frmivalenum_ badiv;
+    memset(&badiv, 0, sizeof(badiv));
+    badiv.index = 0;
+    badiv.pixel_format = V4L2_PIX_FMT_MJPEG;
+    badiv.width = 145;
+    badiv.height = 192;
+    ck("ENUM_FRAMEINTERVALS of a size the camera lacks is EINVAL",
+       io(fd, VIDIOC_ENUM_FRAMEINTERVALS_, &badiv), -EINVAL);
 
     // The sizes a menu offers, and the frame rates for one of them.
     int sawSize = 0;
@@ -309,8 +370,19 @@ static void check_negotiation(int fd) {
     ck("S_PARM 15 fps", io(fd, VIDIOC_S_PARM_, &sp), 0);
     ck("  takes it", sp.parm.capture.timeperframe.denominator == 15, 1);
 
+    // A zero timeperframe is the uAPI's "leave the frame rate alone", not an
+    // error: it is how a caller sets the other capture parameters without
+    // having an opinion about the rate.
+    memset(&sp, 0, sizeof(sp));
+    sp.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ck("S_PARM with no rate keeps the current one", io(fd, VIDIOC_S_PARM_, &sp), 0);
+    ck("  and answers with it", sp.parm.capture.timeperframe.denominator == 15, 1);
+
+    // S_FMT is still accepted with no buffers queued: streaming cannot have
+    // started yet, so it is a negotiation, not a live change.
+    uint32_t current = V4L2_PIX_FMT_MJPEG, cw = 640, ch = 480;
     ck("S_FMT while streaming cannot happen here: no buffers yet",
-       fmt_pix(fd, VIDIOC_S_FMT_, &format, NULL, NULL, NULL, NULL), 0);
+       fmt_pix(fd, VIDIOC_S_FMT_, &current, &cw, &ch, NULL, NULL), 0);
 }
 
 // The streaming half: MMAP buffers, STREAMON, DQBUF, and the frame arriving
@@ -349,7 +421,11 @@ static void check_streaming(int fd) {
         ck("  its length is the frame's", b.length == sizeimage, 1);
         ck("  at a distinct offset", b.m.offset == (uint32_t) i * ((sizeimage + 4095) & ~4095u) ||
            b.m.offset > 0, 1);
-        maps[i] = mmap(NULL, (size_t) b.length, PROT_READ, MAP_SHARED, fd, (off_t) b.m.offset);
+        // The mapping is written here before queueing (the usual pre-fault),
+        // so it must be writable: a PROT_READ mapping faults on that store on
+        // any Linux, this device included.
+        maps[i] = mmap(NULL, (size_t) b.length, PROT_READ | PROT_WRITE,
+                       MAP_SHARED, fd, (off_t) b.m.offset);
         ck("  mmap", maps[i] != MAP_FAILED, 1);
         lengths[i] = b.length;
         memset(maps[i] == MAP_FAILED ? NULL : maps[i], 0, 64);
@@ -377,6 +453,9 @@ static void check_streaming(int fd) {
         ck("  a second time is EINVAL", io(fd, VIDIOC_QBUF_, &q), -EINVAL);
     }
     ck("STREAMON", io(fd, VIDIOC_STREAMON_, &type), 0);
+    // V4L2 treats STREAMON while streaming as success, and a guest that polls
+    // its state with it must not have the still in flight abandoned.
+    ck("STREAMON twice is success", io(fd, VIDIOC_STREAMON_, &type), 0);
 
     // A frame has to land in one of the mappings: DQBUF, and the bytes it
     // says are there start and end like a JPEG.
@@ -410,6 +489,9 @@ static void check_streaming(int fd) {
 
     // Changing the format drops the buffers: V4L2 says the guest has to ask
     // again, and an unchanged buffer table would be the old one.
+    uint32_t nf = V4L2_PIX_FMT_MJPEG, nw = 320, nh = 240;
+    ck("S_FMT after streaming drops the buffers",
+       fmt_pix(fd, VIDIOC_S_FMT_, &nf, &nw, &nh, NULL, NULL), 0);
     memset(&b, 0, sizeof(b));
     b.index = 0;
     b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -539,7 +621,11 @@ int main(int argc, char **argv) {
         if (front >= 0) {
             struct v4l2_capability_ cap;
             ck("  its QUERYCAP", io(front, VIDIOC_QUERYCAP_, &cap), 0);
-            ck("  names aok:video1", strcmp((char *) cap.bus_info, "aok:video1") == 0, 1);
+            // bus_info names the node and carries a prefix a real driver
+            // could use; v4l2-compliance rejects one without.
+            ck("  names the node", strstr((char *) cap.bus_info, "video1") != NULL, 1);
+            ck("  with a platform: prefix",
+               strncmp((char *) cap.bus_info, "platform:", 9) == 0, 1);
             close(front);
         }
     }

@@ -68,6 +68,7 @@ static bool video_node_exists(CameraCapturePosition position) {
 #define V4L2_CAP_STREAMING 0x04000000u
 #define V4L2_CAP_DEVICE_CAPS 0x80000000u
 #define V4L2_CAP_TIMEPERFRAME 0x00001000u
+#define V4L2_CAP_EXT_PIX_FORMAT 0x00200000u
 
 #define V4L2_BUF_TYPE_VIDEO_CAPTURE 1u
 #define V4L2_MEMORY_MMAP 1u
@@ -95,13 +96,76 @@ static bool video_node_exists(CameraCapturePosition position) {
 // buffer (wrong size, conversion failed, or no buffer queued). It is the only
 // way a reader can tell "the camera has not produced a frame yet" from "it is
 // producing frames this device keeps throwing away", which are the same thing
-// from a blocking read.
-#define V4L2_CID_CAMERA_DROPPED (0x00980900 | 0x40)
+// from a blocking read. It lives in the driver-private range because it is
+// this device's own control, not one of the standard user controls; it also
+// keeps v4l2-ctl reading it with VIDIOC_G_CTRL, since it only reaches for
+// G_EXT_CTRLS on a control outside the user class and below this range.
+#define V4L2_CID_AOK_DROPPED 0x08000000     // V4L2_CID_PRIVATE_BASE
 #define V4L2_CTRL_TYPE_INTEGER 1u
+#define V4L2_CTRL_FLAG_DISABLED 0x0002
+#define V4L2_CTRL_FLAG_READ_ONLY 0x0004
+#define V4L2_CTRL_FLAG_NEXT_CTRL 0x80000000u
+// v4l2-ctl asks for the next control with NEXT_CTRL|NEXT_COMPOUND. Both are
+// flags in the same id field, and the kernel masks both off before comparing,
+// so a handler that strips only NEXT_CTRL sees 0x40000000 and thinks the walk
+// is already past every control.
+#define V4L2_CTRL_FLAG_NEXT_COMPOUND 0x40000000u
+#define V4L2_CTRL_CLASS_CAMERA 0x009a0000
 
 #define V4L2_PIX_FMT_NV12 0x3231564eu   /* 'NV12' */
 #define V4L2_PIX_FMT_YUYV 0x56595559u   /* 'YUYV' */
 #define V4L2_PIX_FMT_MJPEG 0x47504a4du  /* 'MJPG' */
+#define V4L2_FMT_FLAG_COMPRESSED 0x0001u
+
+// The three formats these nodes offer. Everything that takes a format goes
+// through this, so the answer is the same everywhere: the kernel's
+// check_fmt() refuses an unknown format with EINVAL for ENUM_FRAMESIZES,
+// ENUM_FRAMEINTERVALS, G_FMT, S_FMT and TRY_FMT alike.
+static bool video_pixel_format_supported(uint32_t pixelFormat) {
+    return pixelFormat == V4L2_PIX_FMT_NV12 || pixelFormat == V4L2_PIX_FMT_YUYV ||
+           pixelFormat == V4L2_PIX_FMT_MJPEG;
+}
+
+// Whether the camera really produces this size (either orientation, so a
+// rotated node still answers for the sizes it advertises).
+static bool video_size_supported(uint32_t width, uint32_t height,
+                                 CameraCapturePosition position) {
+    NSArray<NSValue *> *sizes =
+        [CameraCapture.sharedCapture supportedFrameSizesIncludingPhoto:NO
+                                                           forPosition:position];
+    for (NSValue *value in sizes) {
+        CGSize size = value.CGSizeValue;
+        if ((uint32_t) size.width == width && (uint32_t) size.height == height)
+            return true;
+        if ((uint32_t) size.height == width && (uint32_t) size.width == height)
+            return true;
+    }
+    return false;
+}
+
+// Whether a requested geometry means anything at all. TRY_FMT and S_FMT share
+// it: a client probes with one and applies with the other, so an answer the
+// apply refuses is a trap. Every size that does mean something -- odd sizes,
+// sizes no sensor has, sizes past any mode -- is negotiated rather than
+// refused, which is what the uAPI means by "the driver may adjust the format"
+// and what a client asking for "as big as you can" relies on. Zero is the only
+// geometry with no answer.
+static bool video_geometry_valid(uint32_t width, uint32_t height) {
+    return width > 0 && height > 0;
+}
+
+// A requested dimension as the int the rest of this file works in. Anything
+// past the largest mode a phone sensor has is clamped there FIRST, so the
+// conversion cannot overflow: 0xffffffff is a request for "the biggest you
+// have", not a negative width.
+#define VIDEO_GEOMETRY_CEILING 16384
+static int video_geometry_clamp(uint32_t value) {
+    if (value == 0)
+        return 0;
+    if (value > VIDEO_GEOMETRY_CEILING)
+        return VIDEO_GEOMETRY_CEILING;
+    return (int) value;
+}
 
 #define V4L2_NR_QUERYCAP 0
 #define V4L2_NR_ENUM_FMT 2
@@ -139,6 +203,20 @@ static bool video_node_exists(CameraCapturePosition position) {
 #define V4L2_NR_UNSUBSCRIBE_EVENT 91
 #define V4L2_NR_CREATE_BUFS 92
 #define V4L2_NR_PREPARE_BUF 93
+// Extended controls (Linux 2.6.32). The numbers are Linux's, but this device
+// deliberately does not advertise them (they are absent from video_ioctl_size,
+// so they answer ENOTTY): G_EXT_CTRLS carries a guest pointer to the control
+// array, which this ioctl path cannot marshal, and v4l2-ctl falls back to the
+// legacy QUERYCTRL/G_CTRL path when QUERY_EXT_CTRL is unsupported.
+#define V4L2_NR_QUERY_EXT_CTRL 103
+#define V4L2_NR_G_EXT_CTRLS 71
+#define V4L2_NR_S_EXT_CTRLS 72
+#define V4L2_NR_TRY_EXT_CTRLS 73
+#define V4L2_NR_G_CROPCAP 58        // VIDIOC_CROPCAP
+#define V4L2_NR_G_JPEGCOMP 61
+#define V4L2_NR_G_ENC_INDEX 76
+// Query menu for menu-type controls
+#define V4L2_NR_QUERYMENU 37
 
 #define V4L2_IOC_NR(cmd) ((unsigned) (cmd) & 0xffu)
 #define V4L2_IOC_TYPE(cmd) (((unsigned) (cmd) >> 8) & 0xffu)
@@ -461,6 +539,82 @@ static NSData *video_bgra_to_jpeg(const uint8_t *src, size_t srcStride,
     return result;
 }
 
+// The still pipeline hands back the sensor's own JPEG: landscape pixels plus an
+// EXIF Orientation tag when the "Rotate Frames" switch is on. That is how
+// AVFoundation expresses rotation without re-encoding 12 megapixels, and it is
+// fine for an image viewer. It is not fine for this device: a V4L2 consumer
+// sized its buffers from what G_FMT announced (the node's portrait geometry),
+// so a payload whose coded size is transposed is a frame of the wrong shape.
+//
+// Baking the tag into the pixels makes the bytes the picture the node promised:
+// the coded size equals G_FMT's answer and the orientation tag is gone. The
+// transform is the same one a viewer would apply, so nothing is re-invented --
+// only written down. Costs one decode and one encode per still, which is why
+// only the still path does it (the video path rotates its own BGRA frames).
+static NSData *video_jpeg_upright(NSData *jpeg) {
+    if (jpeg.length == 0)
+        return jpeg;
+    CGImageSourceRef source =
+        CGImageSourceCreateWithData((__bridge CFDataRef) jpeg, NULL);
+    if (source == NULL)
+        return jpeg;
+
+    NSDictionary *properties = CFBridgingRelease(
+        CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    NSNumber *orientation = [properties isKindOfClass:NSDictionary.class]
+        ? properties[(__bridge NSString *) kCGImagePropertyOrientation] : nil;
+    int value = orientation != nil ? orientation.intValue : 1;
+    size_t width = 0, height = 0;
+    if (properties != nil) {
+        NSNumber *w = properties[(__bridge NSString *) kCGImagePropertyPixelWidth];
+        NSNumber *h = properties[(__bridge NSString *) kCGImagePropertyPixelHeight];
+        if (w != nil && h != nil) {
+            width = w.unsignedIntegerValue;
+            height = h.unsignedIntegerValue;
+        }
+    }
+    // 1 is already upright, and it is the only value that needs no work.
+    if (value <= 1 || value > 8 || width == 0 || height == 0) {
+        CFRelease(source);
+        return jpeg;
+    }
+
+    // "Always make a thumbnail" with a max size that is the image's own long
+    // side: the transform is applied and nothing is scaled down.
+    size_t longest = width > height ? width : height;
+    NSDictionary *options = @{
+        (__bridge NSString *) kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+        (__bridge NSString *) kCGImageSourceCreateThumbnailWithTransform : @YES,
+        (__bridge NSString *) kCGImageSourceThumbnailMaxPixelSize : @(longest),
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(
+        source, 0, (__bridge CFDictionaryRef) options);
+    CFRelease(source);
+    if (image == NULL)
+        return jpeg;   // nothing better to hand over than the original
+
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef destination =
+        CGImageDestinationCreateWithData((__bridge CFMutableDataRef) data,
+                                         CFSTR("public.jpeg"), 1, NULL);
+    if (destination == NULL) {
+        CGImageRelease(image);
+        return jpeg;
+    }
+    // Higher than the video encoder's 0.72: this JPEG was already compressed
+    // once by the ISP, and a second pass at streaming quality would be visible
+    // in a photograph that is meant to be looked at.
+    NSDictionary *encode = @{
+        (__bridge NSString *) kCGImageDestinationLossyCompressionQuality : @0.92,
+    };
+    CGImageDestinationAddImage(destination, image,
+                               (__bridge CFDictionaryRef) encode);
+    BOOL ok = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    CGImageRelease(image);
+    return ok && data.length > 0 ? data : jpeg;
+}
+
 // The frame handler's input, normalised to packed BGRA. A camera that cannot
 // deliver 32BGRA hands back its native 420v (two planar Y and CbCr buffers)
 // instead, and every converter below takes one format, so the conversion
@@ -754,15 +908,14 @@ typedef struct {
 - (int)configureWidth:(int)width height:(int)height
            pixelFormat:(uint32_t)pixelFormat
               outWidth:(int *)outWidth outHeight:(int *)outHeight {
-    if (pixelFormat != V4L2_PIX_FMT_NV12 && pixelFormat != V4L2_PIX_FMT_YUYV &&
-            pixelFormat != V4L2_PIX_FMT_MJPEG)
+    if (!video_pixel_format_supported(pixelFormat))
         return _EINVAL;
-    if (width <= 0 || height <= 0 || width > 8192 || height > 8192)
-        return _EINVAL;
-    // The conversions all work on pairs and rows; an odd size is not something
-    // this device can produce.
-    if ((width & 1) != 0 || (height & 1) != 0)
-        return _EINVAL;
+    // The width and height are a request, not a constraint: every size inside
+    // what a sensor could plausibly do is negotiated down to the nearest mode
+    // the camera produces, including odd ones and ones no sensor has. That is
+    // what the uAPI means by "the driver may adjust the format", and it is what
+    // v4l2-compliance checks (S_FMT at 1x1 and at 0x4000 must both succeed).
+    // Refusing a size instead is how this node failed that test.
 
     // A still needs a format that can carry a JPEG. The app's switch makes
     // that opt-in, because the still pipeline produces one photo per capture
@@ -973,12 +1126,16 @@ typedef struct {
         unlock(&_lock);
         return _EINVAL;
     }
-    assert(!_streaming);
-    // Anything captured for a read() no longer has a reader.
-    _photoGeneration++;
-    _photoPending = NO;
-    _streaming = YES;
-    _error = NO;
+    // STREAMON is idempotent in V4L2: "already streaming" is success, not
+    // EBUSY, and re-entering the setup below would abandon the still that is
+    // in flight.
+    if (!_streaming) {
+        // Anything captured for a read() no longer has a reader.
+        _photoGeneration++;
+        _photoPending = NO;
+        _streaming = YES;
+        _error = NO;
+    }
     unlock(&_lock);
 
     // The session may have been interrupted by the app going to the
@@ -1125,6 +1282,13 @@ typedef struct {
         unlock(&_lock);
         return;
     }
+    // The still arrives with the rotation expressed as an EXIF tag. Bake it into
+    // the pixels so the coded size is the node's own geometry, which is what a
+    // V4L2 consumer sized its buffers for. Outside the lock: this is a 12 MP
+    // decode and encode, and a frame arriving meanwhile must not wait on it.
+    unlock(&_lock);
+    jpeg = video_jpeg_upright(jpeg);
+    lock(&_lock, 0);
     if (!_photoForRead) {
         if (!_streaming || _hostFD < 0) {
             // STREAMOFF while the sensor was working.
@@ -1541,41 +1705,75 @@ static int video_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t page
     return err;
 }
 
-// The ioctl commands this device answers. Anything else is ENOTTY, which is
-// what a V4L2 program reads as "this device does not do that".
+// The ioctl commands this device answers. The command number carries a
+// direction and a size as well as the NR, and both have to make sense: a
+// request whose direction is not the one the handler takes, or whose size is
+// smaller than the struct it reads, is ENOTTY. v4l2-compliance probes exactly
+// those (_IOC(_IOC_READ, 'V', 0, 0x3fff) and friends), so a handler that only
+// looks at the NR answers requests no driver would.
+//
+// The size is a MINIMUM, not an equality, but only up to the largest struct in
+// the uAPI. A caller built against a different header may pass a slightly
+// larger struct than this build knows, and the driver reads the prefix it does
+// know -- demanding an exact size refused an ordinary REQBUFS whose header
+// carried one more reserved field. A request far larger than any v4l2 struct is
+// not one of these ioctls at all, and v4l2-compliance probes exactly that with
+// _IOC(_IOC_READ|_IOC_WRITE, 'V', 0, 0x3fff). The minimum is per ABI because
+// struct v4l2_format (its union holds v4l2_window) and struct v4l2_buffer
+// (timeval plus a pointer-sized union) carry a pointer/long; everything else is
+// u32 fields and is the same on i386.
+#define VIDEO_IOCTL_MAX_SIZE 4096
+struct video_ioctl_entry {
+    unsigned nr;
+    unsigned dir;
+    ssize_t min64;
+    ssize_t min32;
+};
+
+static const struct video_ioctl_entry video_ioctl_table[] = {
+    {V4L2_NR_QUERYCAP, 2 /* _IOC_READ */, 104, 104},
+    {V4L2_NR_ENUM_FMT, 3, 64, 64},
+    {V4L2_NR_G_FMT, 3, 208, 204},
+    {V4L2_NR_S_FMT, 3, 208, 204},
+    {V4L2_NR_TRY_FMT, 3, 208, 204},
+    {V4L2_NR_REQBUFS, 3, 20, 20},
+    {V4L2_NR_QUERYBUF, 3, 88, 68},
+    {V4L2_NR_QBUF, 3, 88, 68},
+    {V4L2_NR_DQBUF, 3, 88, 68},
+    {V4L2_NR_PREPARE_BUF, 3, 88, 68},
+    {V4L2_NR_G_PARM, 3, 204, 204},
+    {V4L2_NR_S_PARM, 3, 204, 204},
+    {V4L2_NR_ENUMINPUT, 3, 80, 80},
+    {V4L2_NR_G_INPUT, 2, 4, 4},
+    {V4L2_NR_S_INPUT, 3, 4, 4},
+    {V4L2_NR_ENUM_FRAMESIZES, 3, 44, 44},
+    {V4L2_NR_ENUM_FRAMEINTERVALS, 3, 52, 52},
+    {V4L2_NR_G_CTRL, 3, 8, 8},
+    {V4L2_NR_S_CTRL, 3, 8, 8},
+    {V4L2_NR_QUERYCTRL, 3, 68, 68},
+    {V4L2_NR_QUERYMENU, 3, 44, 44},
+    {V4L2_NR_STREAMON, 1 /* _IOC_WRITE */, 4, 4},
+    {V4L2_NR_STREAMOFF, 1, 4, 4},
+    {V4L2_NR_G_PRIORITY, 2, 4, 4},
+    {V4L2_NR_S_PRIORITY, 1, 4, 4},
+    {V4L2_NR_LOG_STATUS, 0 /* _IOC_NONE */, 0, 0},
+};
+
 static ssize_t video_ioctl_size(int cmd) {
     if (V4L2_IOC_TYPE(cmd) != V4L2_IOC_TYPE_VIDEO)
         return -1;
-    switch (V4L2_IOC_NR(cmd)) {
-        case V4L2_NR_QUERYCAP:
-        case V4L2_NR_ENUM_FMT:
-        case V4L2_NR_G_FMT:
-        case V4L2_NR_S_FMT:
-        case V4L2_NR_TRY_FMT:
-        case V4L2_NR_REQBUFS:
-        case V4L2_NR_QUERYBUF:
-        case V4L2_NR_QBUF:
-        case V4L2_NR_DQBUF:
-        case V4L2_NR_PREPARE_BUF:
-        case V4L2_NR_G_PARM:
-        case V4L2_NR_S_PARM:
-        case V4L2_NR_ENUMINPUT:
-        case V4L2_NR_G_INPUT:
-        case V4L2_NR_S_INPUT:
-        case V4L2_NR_ENUM_FRAMESIZES:
-        case V4L2_NR_ENUM_FRAMEINTERVALS:
-        case V4L2_NR_G_CTRL:
-        case V4L2_NR_S_CTRL:
-        case V4L2_NR_QUERYCTRL:
-        case V4L2_NR_STREAMON:
-        case V4L2_NR_STREAMOFF:
-        case V4L2_NR_G_PRIORITY:
-        case V4L2_NR_S_PRIORITY:
-        case V4L2_NR_EXPBUF:
-        case V4L2_NR_CREATE_BUFS:
-            return (ssize_t) V4L2_IOC_SIZE(cmd);
-        case V4L2_NR_LOG_STATUS:
-            return 0;
+    unsigned nr = V4L2_IOC_NR(cmd);
+    unsigned dir = ((unsigned) cmd >> 30) & 0x3u;
+    ssize_t size = (ssize_t) V4L2_IOC_SIZE(cmd);
+    for (size_t i = 0; i < sizeof(video_ioctl_table) / sizeof(video_ioctl_table[0]); i++) {
+        const struct video_ioctl_entry *entry = &video_ioctl_table[i];
+        if (entry->nr != nr || entry->dir != dir)
+            continue;
+        if (size > VIDEO_IOCTL_MAX_SIZE)
+            return -1;
+        if (size >= entry->min64 || size >= entry->min32)
+            return size;
+        return -1;
     }
     return -1;
 }
@@ -1628,16 +1826,30 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (size < 104)
                 return _EINVAL;
             uint8_t *p = arg;
-            memset(p, 0, 104);
+            // Zero the entire buffer to avoid uninitialized memory reads
+            memset(p, 0, size);
             snprintf((char *) p, 16, "aok");
             snprintf((char *) p + 16, 32, "AOK Camera");
-            snprintf((char *) p + 48, 32, "aok:video%d",
+            // A bus_info a real driver could report: v4l2-compliance rejects
+            // anything without a known prefix (usb-, PCI:, platform:, ...),
+            // and "aok:video0" matched none of them. The node is part of this
+            // platform, so platform: is the honest prefix.
+            snprintf((char *) p + 48, 32, "platform:aok-video%d",
                      file.position == CameraCapturePositionFront ? 1 : 0);
+            // EXT_PIX_FORMAT is set by the core for every modern driver and
+            // means pix_format's extended fields (ycbcr_enc, quantization,
+            // xfer_func) are filled in, which this device does.
             uint32_t caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
-                            V4L2_CAP_READWRITE | V4L2_CAP_DEVICE_CAPS;
+                            V4L2_CAP_READWRITE | V4L2_CAP_DEVICE_CAPS |
+                            V4L2_CAP_EXT_PIX_FORMAT;
+            // device_caps is the same set MINUS V4L2_CAP_DEVICE_CAPS: the flag
+            // marks capabilities[] as authoritative, so a device that repeats
+            // it in device_caps is claiming the flag describes the device
+            // (v4l2-compliance: "dcaps & V4L2_CAP_DEVICE_CAPS").
+            uint32_t device_caps = caps & ~(uint32_t) V4L2_CAP_DEVICE_CAPS;
             video_wr32(p + 80, (6u << 16) | (1u << 8));   // KERNEL_VERSION(6,1,0)
             video_wr32(p + 84, caps);
-            video_wr32(p + 88, caps);
+            video_wr32(p + 88, device_caps);
             return 0;
         }
 
@@ -1645,6 +1857,10 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (size < 64)
                 return _EINVAL;
             uint8_t *p = arg;
+            // index and type belong to the caller. v4l2-ctl enumerates by
+            // incrementing index in the struct it passes in, so a memset that
+            // takes the field with it restarts the walk from zero. (That hid
+            // every format but the first until this was fixed.)
             uint32_t index = video_rd32(p + 0);
             uint32_t type = video_rd32(p + 4);
             if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -1653,13 +1869,26 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
                 uint32_t format;
                 const char *name;
             } formats[] = {
-                {V4L2_PIX_FMT_NV12, "YUV 4:2:0 (NV12)"},
+                // The description is the uAPI's own string for the format, not
+                // a free-form label: v4l2-compliance compares it against
+                // pixfmt2s() and fails a driver that invents its own ("was
+                // 'YUV 4:2:0 (NV12)', expected 'Y/UV 4:2:0'").
+                {V4L2_PIX_FMT_NV12, "Y/UV 4:2:0"},
                 {V4L2_PIX_FMT_YUYV, "YUYV 4:2:2"},
                 {V4L2_PIX_FMT_MJPEG, "Motion-JPEG"},
             };
             if (index >= sizeof(formats) / sizeof(formats[0]))
                 return _EINVAL;
-            memset(p + 8, 0, 56);
+            memset(p, 0, size);
+            video_wr32(p + 0, index);
+            video_wr32(p + 4, type);
+            // A compressed format has to say so. FFmpeg's v4l2 demuxer picks
+            // its raw path or its compressed path from this flag, and without
+            // it MJPEG is listed as "Raw: Unsupported" and skipped, so
+            // `-input_format mjpeg` has nothing to choose and the only way to
+            // get a JPEG out is the raw path's full-frame drag.
+            if (formats[index].format == V4L2_PIX_FMT_MJPEG)
+                video_wr32(p + 8, V4L2_FMT_FLAG_COMPRESSED);
             snprintf((char *) p + 12, 32, "%s", formats[index].name);
             video_wr32(p + 44, formats[index].format);
             return 0;
@@ -1670,6 +1899,16 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (size < pixOffset + V4L2_PIX_FORMAT_SIZE)
                 return _EINVAL;
             uint8_t *p = arg;
+            // The caller names the buffer type it wants a format for, and a
+            // type this device does not do has to be refused. v4l2-ctl --all
+            // asks G_FMT for VIDEO_OUTPUT_OVERLAY (its capabilities have no
+            // overlay either way) and, on seeing success, reads the union as
+            // a v4l2_window: answering with a pix_format put colorspace|priv
+            // where win.clips lives, and it free()d that pointer. The kernel
+            // refuses any type the device lacks instead of filling one in.
+            uint32_t type = video_rd32(p + 0);
+            if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return _EINVAL;
             // A guest's struct is the full ABI one (a 208-byte union), and
             // fd_ioctl copies the guest's bytes in first: every field past
             // the 48 this device writes would otherwise be the guest's own
@@ -1691,20 +1930,27 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             uint8_t *p = arg;
             uint32_t type = video_rd32(p + 0);
             uint32_t pixelFormat = video_rd32(p + pixOffset + 8);
-            int width = (int) video_rd32(p + pixOffset + 0);
-            int height = (int) video_rd32(p + pixOffset + 4);
+            // The uAPI's width and height are unsigned, and a request larger
+            // than any sensor is a negotiation ("the biggest you have"), not an
+            // error. Reading them as int turned 0xffffffff -- what a caller
+            // that cleared its struct to 0xff sends, and what v4l2-compliance
+            // sends -- into -1 and refused a request that should be clamped.
+            uint32_t width = video_rd32(p + pixOffset + 0);
+            uint32_t height = video_rd32(p + pixOffset + 4);
             if (type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
                 return _EINVAL;
-            if (pixelFormat != V4L2_PIX_FMT_NV12 && pixelFormat != V4L2_PIX_FMT_YUYV &&
-                    pixelFormat != V4L2_PIX_FMT_MJPEG)
+            // Zero is the one geometry with no answer: it names no picture at
+            // all. Everything else, including sizes past every mode, is
+            // negotiated down to a real one below.
+            if (!video_pixel_format_supported(pixelFormat) || !video_geometry_valid(width, height))
                 return _EINVAL;
-
             if (nr == V4L2_NR_TRY_FMT) {
-                int actualWidth = width, actualHeight = height;
+                int actualWidth = video_geometry_clamp(width);
+                int actualHeight = video_geometry_clamp(height);
                 BOOL includePhoto = (pixelFormat == V4L2_PIX_FMT_MJPEG &&
                                      [CameraCapture guestStillPhotoEnabled]);
-                if (![CameraCapture.sharedCapture nearestSizeToWidth:width
-                                                              height:height
+                if (![CameraCapture.sharedCapture nearestSizeToWidth:actualWidth
+                                                              height:actualHeight
                                                       includingPhoto:includePhoto
                                                             outWidth:&actualWidth
                                                            outHeight:&actualHeight])
@@ -1721,8 +1967,9 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
                 return 0;
             }
 
-            int actualWidth = width, actualHeight = height;
-            int err = [file configureWidth:width height:height
+            int actualWidth = video_geometry_clamp(width);
+            int actualHeight = video_geometry_clamp(height);
+            int err = [file configureWidth:actualWidth height:actualHeight
                                pixelFormat:pixelFormat
                                   outWidth:&actualWidth outHeight:&actualHeight];
             if (err < 0) {
@@ -1819,8 +2066,14 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (nr == V4L2_NR_S_PARM) {
                 uint32_t numerator = video_rd32(p + 12);
                 uint32_t denominator = video_rd32(p + 16);
+                // Zero timeperframe is not an error, it is "keep the rate that
+                // is in effect": the uAPI defines it as the way to set the
+                // other capture parameters without touching the frame rate,
+                // and v4l2-compliance sends exactly that on every S_PARM it
+                // does not care about the rate for. Refusing it made a
+                // conformant request fail the whole G/S_PARM test.
                 if (numerator == 0 || denominator == 0)
-                    return _EINVAL;
+                    goto parm_reply;
                 double rate = (double) denominator / (double) numerator;
                 // Zero means the capture is not this file's (closed under
                 // it, or the switch was turned off): there is no rate to
@@ -1829,11 +2082,24 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
                 if (applied > 0)
                     file.frameRate = applied;
             }
+        parm_reply:
+            // Only zero the output fields, not the input
             video_wr32(p + 4, V4L2_CAP_TIMEPERFRAME);   // capture.capability
             video_wr32(p + 8, 0);                       // capturemode
             double rate = file.frameRate > 0 ? file.frameRate : VIDEO_DEFAULT_FPS;
             video_wr32(p + 12, 1);                      // timeperframe.numerator
             video_wr32(p + 16, (uint32_t) lround(rate));  // denominator
+            // extendedmode at 20, readbuffers at 24, then reserved[4] at 28:
+            // struct v4l2_captureparm is {capability, capturemode,
+            // timeperframe, extendedmode, readbuffers, reserved[4]}. The guest
+            // passes its own bytes in, and a driver that echoes them back is
+            // handing out uninitialised memory (v4l2-compliance: "reserved not
+            // zeroed"), so every field this device does not set is zeroed.
+            // readbuffers is non-zero because the node advertises READWRITE and
+            // read() really does deliver frames.
+            video_wr32(p + 20, 0);                      // extendedmode
+            video_wr32(p + 24, 2);                      // readbuffers
+            memset(p + 28, 0, size > 28 ? size - 28 : 0);
             return 0;
         }
 
@@ -1841,9 +2107,11 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (size < 76)
                 return _EINVAL;
             uint8_t *p = arg;
-            if (video_rd32(p + 0) != 0)
+            uint32_t index = video_rd32(p + 0);
+            if (index != 0)
                 return _EINVAL;
-            memset(p, 0, 76);
+            memset(p, 0, size);
+            video_wr32(p + 0, index);
             NSString *name = [CameraCapture nameForPosition:file.position];
             snprintf((char *) p + 4, 32, "%s", name.UTF8String ?: "Camera");
             video_wr32(p + 36, V4L2_INPUT_TYPE_CAMERA);
@@ -1865,43 +2133,68 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
             if (size < 44)
                 return _EINVAL;
             uint8_t *p = arg;
+            // index and pixel_format are the caller's fields, and the caller
+            // does not reset them between calls: it increments index to walk
+            // the list. Zeroing the struct here made every call report the
+            // second size forever (288x352 on the test device) because the
+            // increment was undone each time.
             uint32_t index = video_rd32(p + 0);
             uint32_t pixelFormat = video_rd32(p + 4);
+            if (!video_pixel_format_supported(pixelFormat))
+                return _EINVAL;
             // The still size is a size the caller can ask for only when it
             // chooses MJPEG and has the app's still switch on; advertising it
             // for NV12 would be a size S_FMT then refuses.
             BOOL includePhoto = (pixelFormat == V4L2_PIX_FMT_MJPEG &&
                                  [CameraCapture guestStillPhotoEnabled]);
             NSArray<NSValue *> *sizes =
-                [CameraCapture.sharedCapture supportedFrameSizesIncludingPhoto:includePhoto];
+                [CameraCapture.sharedCapture supportedFrameSizesIncludingPhoto:includePhoto forPosition:file.position];
             if (index >= sizes.count)
                 return _EINVAL;
-            CGSize size = sizes[index].CGSizeValue;
-            memset(p + 8, 0, 36);
+            CGSize sz = sizes[index].CGSizeValue;
+            memset(p, 0, size);
+            video_wr32(p + 0, index);
+            video_wr32(p + 4, pixelFormat);
             video_wr32(p + 8, V4L2_FRMSIZE_TYPE_DISCRETE);
-            video_wr32(p + 12, (uint32_t) size.width);
-            video_wr32(p + 16, (uint32_t) size.height);
+            video_wr32(p + 12, (uint32_t) sz.width);
+            video_wr32(p + 16, (uint32_t) sz.height);
             return 0;
         }
 
         case V4L2_NR_ENUM_FRAMEINTERVALS: {
+            // struct v4l2_frmivalenum: index, pixel_format, width and height
+            // are the caller's fields, and v4l2-ctl walks the list by
+            // incrementing index. Keep them across the output zeroing, as with
+            // the other enumerations.
             if (size < 52)
                 return _EINVAL;
             uint8_t *p = arg;
-            // The second index ends the enumeration; without it v4l2-ctl asks
-            // forever.
-            if (video_rd32(p + 0) != 0)
+            uint32_t index = video_rd32(p + 0);
+            uint32_t pixelFormat = video_rd32(p + 4);
+            uint32_t width = video_rd32(p + 8);
+            uint32_t height = video_rd32(p + 12);
+            if (!video_pixel_format_supported(pixelFormat))
                 return _EINVAL;
-            // The requested size is ignored deliberately: this device has one
-            // frame rate per format rather than a discrete list per size, so
-            // every size reports the active format's rate.
+            if (index != 0)
+                return _EINVAL;
+            // An interval is for a size the device actually produces. Answering
+            // for 145x192 says "this mode exists", and a client that takes the
+            // answer at face value asks for a size that is then negotiated to
+            // something else (v4l2-compliance: "found frame intervals for
+            // invalid size").
+            if (!video_size_supported(width, height, file.position))
+                return _EINVAL;
             double max = CameraCapture.sharedCapture.maxFrameRate;
             if (max <= 0)
                 max = VIDEO_DEFAULT_FPS;
-            memset(p + 16, 0, 36);
+            memset(p, 0, size);
+            video_wr32(p + 0, index);
+            video_wr32(p + 4, pixelFormat);
+            video_wr32(p + 8, width);
+            video_wr32(p + 12, height);
             video_wr32(p + 16, V4L2_FRMIVAL_TYPE_DISCRETE);
-            video_wr32(p + 20, 1);
-            video_wr32(p + 24, (uint32_t) lround(max));
+            video_wr32(p + 20, 1);                        // numerator
+            video_wr32(p + 24, (uint32_t) lround(max));   // denominator
             return 0;
         }
 
@@ -1917,43 +2210,106 @@ static int video_ioctl_locked(struct fd *fd, int cmd, void *arg, CameraDeviceFil
         }
 
         // One read-only control, for diagnosis: the drop count.
+        // Only our custom control is exposed. Standard camera controls are not
+        // advertised, so v4l2-ctl --all won't try to query them.
         case V4L2_NR_G_CTRL: {
             if (size < 8)
                 return _EINVAL;
             uint8_t *p = arg;
-            if (video_rd32(p + 0) != V4L2_CID_CAMERA_DROPPED)
-                return _EINVAL;
-            video_wr32(p + 0, V4L2_CID_CAMERA_DROPPED);
-            video_wr32(p + 4, (uint32_t) [file droppedFrames]);
-            return 0;
+            // id is the caller's input; it must be read before the output
+            // zeroing or every request looks like id 0.
+            uint32_t id = video_rd32(p + 0);
+            if (id == V4L2_CID_AOK_DROPPED) {
+                memset(p, 0, size);
+                video_wr32(p + 0, id);
+                video_wr32(p + 4, (uint32_t) [file droppedFrames]);
+                return 0;
+            }
+            return _EINVAL;
         }
         case V4L2_NR_QUERYCTRL: {
-            if (size < 44)
+            // struct v4l2_queryctrl, 68 bytes: id in, the rest out. v4l2-ctl
+            // enumerates with either a walking id or the NEXT_CTRL flag; both
+            // are answered here, and the id survives the zeroing.
+            if (size < 68)
                 return _EINVAL;
             uint8_t *p = arg;
-            if (video_rd32(p + 0) != V4L2_CID_CAMERA_DROPPED)
+            uint32_t id = video_rd32(p + 0);
+            if (id & V4L2_CTRL_FLAG_NEXT_CTRL) {
+                uint32_t after = id & ~(uint32_t) (V4L2_CTRL_FLAG_NEXT_CTRL |
+                                                   V4L2_CTRL_FLAG_NEXT_COMPOUND);
+                if (after >= V4L2_CID_AOK_DROPPED)
+                    return _EINVAL;
+                id = V4L2_CID_AOK_DROPPED;
+            } else if (id != V4L2_CID_AOK_DROPPED) {
                 return _EINVAL;
-            memset(p, 0, 44);
-            snprintf((char *) p + 4, 32, "Frames Dropped");   // name[32]
-            video_wr32(p + 36, V4L2_CTRL_TYPE_INTEGER);
-            video_wr32(p + 40, 0x0004);   // V4L2_CTRL_FLAG_READ_ONLY
+            }
+            memset(p, 0, size);
+            video_wr32(p + 0, id);
+            video_wr32(p + 4, V4L2_CTRL_TYPE_INTEGER);
+            snprintf((char *) p + 8, 32, "Frames Dropped");
+            video_wr32(p + 40, 0);                // minimum
+            video_wr32(p + 44, 0x7fffffffu);      // maximum
+            video_wr32(p + 48, 1);                // step
+            video_wr32(p + 56, V4L2_CTRL_FLAG_READ_ONLY);
             return 0;
         }
 
-        // No tuner, no analog standard, no dmabuf export, no events: the
-        // answers a capture-only device gives.
+        // Extended controls: deliberately not advertised. G_EXT_CTRLS carries
+        // a guest pointer to the control array, which this ioctl path cannot
+        // marshal, and none of the extended-control requests are listed in
+        // video_ioctl_size, so they answer ENOTTY. v4l2-ctl then falls back to
+        // the legacy QUERYCTRL/G_CTRL path handled above. The cases stay for
+        // the day the numbers are wired up.
+        case V4L2_NR_G_EXT_CTRLS: {
+            if (size < 16)
+                return _EINVAL;
+            uint8_t *p = arg;
+            uint32_t ctrl_class = video_rd32(p + 0);
+            if (ctrl_class != V4L2_CTRL_CLASS_CAMERA)
+                return _EINVAL;
+            // No controls in this class. Return success with count=0.
+            video_wr32(p + 4, 0);
+            video_wr32(p + 8, 0);   // error_idx = 0
+            return 0;
+        }
+        case V4L2_NR_S_EXT_CTRLS:
+        case V4L2_NR_TRY_EXT_CTRLS: {
+            return _EINVAL;
+        }
+
+        // No tuner, no analog standard, no dmabuf export, no events. EXPBUF
+        // and CREATE_BUFS are absent from the table for the same reason and
+        // answer ENOTTY: the kernel's ioctl dispatch returns -ENOTTY for any
+        // op the driver does not implement, and v4l2-compliance reads an
+        // EINVAL there as "the op exists but is broken" and then fails the
+        // whole buffer test on it.
         case V4L2_NR_S_CTRL:
         case V4L2_NR_G_STD:
         case V4L2_NR_S_STD:
         case V4L2_NR_ENUMSTD:
-        case V4L2_NR_EXPBUF:
-        case V4L2_NR_CREATE_BUFS:
         case V4L2_NR_DQEVENT:
         case V4L2_NR_SUBSCRIBE_EVENT:
         case V4L2_NR_UNSUBSCRIBE_EVENT:
         case V4L2_NR_G_FBUF:
         case V4L2_NR_S_FBUF:
         case V4L2_NR_OVERLAY:
+            return _EINVAL;
+        // Crop capabilities, JPEG compression, encoder index - not supported.
+        // Return success with zeroed buffer so v4l2-ctl --all doesn't crash
+        // when it reads the uninitialized output structure.
+        case V4L2_NR_G_CROPCAP:
+        case V4L2_NR_G_JPEGCOMP:
+        case V4L2_NR_G_ENC_INDEX: {
+            if (size > 0) {
+                uint8_t *p = arg;
+                memset(p, 0, size);
+            }
+            return 0;
+        }
+        // QUERYMENU for menu-type controls (used by v4l2-ctl --list-ctrls-menus
+        // which --all may invoke). We have no menu controls, so return EINVAL.
+        case V4L2_NR_QUERYMENU:
             return _EINVAL;
     }
     return _ENOTTY;

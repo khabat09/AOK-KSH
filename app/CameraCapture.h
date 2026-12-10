@@ -75,7 +75,7 @@ typedef NS_ENUM(int, CameraCapturePosition) {
 // Sizes the device can deliver. With includePhoto the largest size the photo
 // pipeline can return synchronously is appended when it is not already a video
 // size; the caller passes YES only for the format that can carry it (MJPEG).
-- (NSArray<NSValue *> *)supportedFrameSizesIncludingPhoto:(BOOL)includePhoto;    // NSValue of CGSize
+- (NSArray<NSValue *> *)supportedFrameSizesIncludingPhoto:(BOOL)includePhoto forPosition:(CameraCapturePosition)position;    // NSValue of CGSize
 - (double)maxFrameRate;
 
 // What a requested size will actually become: the nearest size the device can
