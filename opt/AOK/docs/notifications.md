@@ -67,6 +67,10 @@ to `0`, which iOS does not do when a notification is removed: without it the red
 dot stays. The Notifications applet's own list is emptied too, so it agrees with
 what the system now has.
 
+It is not atomic against a post already in flight: a notification that another
+process handed to iOS at the same moment can still appear, because the removal
+covers what iOS is holding when the clear runs. Clear again if that happens.
+
 `clear` has to be the only field, because "post this" and "remove everything" in
 one write have no sensible order; `{"clear":true,"title":"x"}` is `EINVAL`.
 `{"clear":false}` is a no-op that returns success, so a script can pass a
@@ -150,7 +154,13 @@ other encoding, or a sound longer than 30 seconds, plays as the default sound.
 
 The file is copied into the app's own `Library/Sounds` under a unique name, so
 editing or deleting the guest file afterwards does not change a notification
-that is already scheduled. Copies are pruned to the newest 32.
+that is already scheduled. Copies are pruned to the newest 32, and only ones
+more than a minute old are removed, so a burst of sound writes briefly keeps
+more than 32. A notification scheduled far enough ahead — or repeating for long
+enough — can outlive its copy: once 32 newer sounds have been installed, the old
+copy is removed and that notification plays the default sound instead. Images do
+not have this problem: iOS copies an attachment into the request when it is
+added.
 
 ## Images and links
 
@@ -177,6 +187,11 @@ is dropped so a stale buffer does not swallow later writes; the next write then
 starts a new document, and a write of nothing but whitespace on that descriptor
 is a no-op rather than a continuation of the document just dropped.
 
+Writes on one descriptor take turns, and closing it waits for a write already in
+flight: while a write is waiting for iOS, both a second write and a `close()` on
+the same descriptor wait behind it, so either can take as long as that write
+does. Another descriptor is not affected.
+
 A **single** small write — under 512 bytes — that ends in whitespace is the
 writer stopping, which is what `echo` and `printf` always do; if the object is
 still incomplete it is rejected with `EINVAL` instead of waiting, so a typo is
@@ -198,6 +213,16 @@ when the descriptor closes or after 10 seconds — the write succeeds and nothin
 is posted. Below 512 bytes a typo is an error; at 512 bytes and above it is
 silent, so a large one-shot write that must not be missed is better checked by
 the notification arriving than by the exit status.
+
+The buffer holds **one** document, so a second document written onto a
+descriptor whose previous one is still incomplete is appended to it rather than
+starting a new one: `{"title":"a"` followed by `{"title":"b"}` is the single
+malformed document `{"title":"a"{"title":"b"}`, which never closes, is dropped
+at close, and is never posted — and both writes return success. Complete
+documents in sequence are fine (the first is posted and the buffer is emptied),
+so this only bites a writer that writes the next document while the previous one
+is still short. Give each document its own open, or close the descriptor between
+them when the previous one may not have been complete.
 
 `url` is stored in the notification's `userInfo` under `"url"`, and opens when
 the notification is tapped. It works with any URL scheme iOS can open, so it
@@ -275,8 +300,9 @@ told about a command you have already started.
     `imageBase64`; an image that is not `https`, not PNG/JPEG/GIF, or over
     10 MB; a `sound` path that is not a regular file (a directory or a FIFO),
     whose file is not CAF, AIFF or WAV, or that is over 8 MB; more than 10
-    buttons, a button without an `id` or `title`, or duplicate button ids; or a
-    write over 16 MiB;
+    buttons, a button without an `id` or `title`, or duplicate button ids; more
+    than 64 MiB of unfinished documents held across all descriptors at once; or
+    a write over 16 MiB;
   - "operation not permitted" (`EPERM`): notifications are not allowed;
   - "connection timed out" (`ETIMEDOUT`): iOS did not answer within five
     seconds — normally the first write, while the permission request is up — or
