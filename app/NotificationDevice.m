@@ -1792,41 +1792,37 @@ static ssize_t notification_write(struct fd *fd, const void *buf, size_t size) {
         visible--;
     notification_buffer_init();
     NSValue *key = [NSValue valueWithPointer:fd];
-    if (visible == 0) {
-        [g_buffer_lock lock];
-        AOKNotificationBuffer *inProgress = g_buffers[key];
-        BOOL idle = (inProgress == nil || inProgress.data.length == 0);
-        [g_buffer_lock unlock];
-        if (idle)
-            return (ssize_t) size;
-    }
-    // Where a writer stopped and where a stream chunk happened to cut look the
-    // same; only the trailing whitespace itself is visible from here.
-    BOOL endedInWhitespace = (visible < size);
 
     [g_buffer_lock lock];
     AOKNotificationBuffer *buffer = g_buffers[key];
+    // Drop an expired partial before this write is judged, so "no document in
+    // progress" means what the writer sees: a descriptor whose last attempt
+    // went quiet ten seconds ago has no document, and a newline-only write on
+    // it is `echo ""`, not a continuation of bytes that are about to be
+    // discarded. Judging idleness before the purge made that newline look like
+    // a truncated document -- the one shape that contradicted the rule above.
+    if (buffer != nil && buffer.data.length > 0 &&
+            notification_buffer_purge_if_old(key)) {
+        buffer = nil;  // removed from the dictionary; this write starts afresh
+    }
+    if (visible == 0 && (buffer == nil || buffer.data.length == 0)) {
+        [g_buffer_lock unlock];
+        return (ssize_t) size;
+    }
     if (buffer == nil) {
         buffer = [AOKNotificationBuffer new];
         buffer.data = [NSMutableData data];
         g_buffers[key] = buffer;
     }
-    // If the buffer has existing data and is older than the limit, purge it.
-    // The purge removes the buffer from the dictionary, so we re-fetch.
-    if (buffer.data.length > 0) {
-        if (notification_buffer_purge_if_old(key)) {
-            // Old partial document purged; buffer removed from dictionary.
-            // Create a fresh buffer for this write.
-            buffer = [AOKNotificationBuffer new];
-            buffer.data = [NSMutableData data];
-            g_buffers[key] = buffer;
-        }
-    }
-    // Set or reset the started timestamp when the first bytes of a document
-    // go in. This way a long-lived descriptor doesn't purge its own buffer.
+    // Set the started timestamp when the first bytes of a document go in. This
+    // way a long-lived descriptor doesn't purge its own buffer.
     if (buffer.data.length == 0)
         buffer.started = [NSDate date];
     [g_buffer_lock unlock];
+
+    // Where a writer stopped and where a stream chunk happened to cut look the
+    // same; only the trailing whitespace itself is visible from here.
+    BOOL endedInWhitespace = (visible < size);
 
     // Serialize writers on one descriptor: a second write while the first is
     // still posting would otherwise append to the same document.

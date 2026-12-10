@@ -173,7 +173,9 @@ file piped in) is buffered as it arrives, so `cat` and pipelines work. The
 buffer belongs to the open descriptor: a second `>` redirect starts a new
 document, and a document that is never completed is discarded when the
 descriptor closes. A partial document that is not completed within 10 seconds
-is dropped so a stale buffer does not swallow later writes.
+is dropped so a stale buffer does not swallow later writes; the next write then
+starts a new document, and a write of nothing but whitespace on that descriptor
+is a no-op rather than a continuation of the document just dropped.
 
 A **single** small write — under 512 bytes — that ends in whitespace is the
 writer stopping, which is what `echo` and `printf` always do; if the object is
@@ -297,7 +299,9 @@ told about a command you have already started.
   not resolve an `image` or read a `sound` file, so it neither downloads nor
   fails on one.
 - **A trailing newline is fine**, so `echo` works without `-n`. A write that is
-  only a newline does nothing.
+  only a newline does nothing — including on a descriptor whose earlier write
+  left a document incomplete: the stale partial is dropped, and the newline is
+  not mistaken for a continuation of it.
 - **Reading it returns nothing** — end of file at once.
 - **It exists only in the app.** The command-line build has no iOS to ask.
 
